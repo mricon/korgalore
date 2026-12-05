@@ -8,6 +8,11 @@ credentials = '/path/to/personal-credentials.json'
 # Prevent Gmail from marking imported messages as spam (default: false):
 # never_mark_spam = true
 
+# Optional: conditional initial-arrival rules (applied only if Message-ID is not yet in mailbox)
+# [[targets.personal.rules]]
+# recipient = ['user@example.com', '@example.com']
+# labels = ['INBOX']
+
 [targets.work]
 type = 'gmail'
 credentials = '/path/to/work-credentials.json'

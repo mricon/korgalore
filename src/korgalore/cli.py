@@ -71,6 +71,7 @@ from korgalore.maintainers import (
 )
 from korgalore.message import DEFAULT_MESSAGE_DATE
 from korgalore.pipe_target import PipeTarget
+from korgalore.rules import DeliveryRule, evaluate_rules, parse_rules
 from korgalore.summarizer import (
     Summarizer,
     SummaryCache,
@@ -269,6 +270,116 @@ def stdin_is_terminal() -> bool:
     return bool(sys.stdin is not None and sys.stdin.isatty())
 
 
+def target_has_rules(config: Mapping[str, Any], identifier: str) -> bool:
+    """Return whether any message delivered to a target can get rule labels.
+
+    Such a target has to look for an older copy of each message before it
+    imports it. On Gmail that needs the ``gmail.modify`` OAuth scope; on
+    JMAP it costs one more query per message.
+
+    Args:
+        config: Parsed korgalore configuration mapping.
+        identifier: Target name to inspect.
+
+    Returns:
+        True if the target or any non-digest delivery targeting it defines rules.
+    """
+    target_cfg = config.get('targets', {}).get(identifier)
+    if isinstance(target_cfg, Mapping) and target_cfg.get('rules'):
+        return True
+    deliveries = config.get('deliveries', {})
+    if isinstance(deliveries, Mapping):
+        for details in deliveries.values():
+            if not isinstance(details, Mapping):
+                continue
+            if details.get('target') != identifier:
+                continue
+            if details.get('mode', 'message') == 'digest':
+                continue
+            if details.get('rules'):
+                return True
+    return False
+
+
+def parse_target_rules(targets_cfg: Mapping[str, Any]) -> dict[str, list[DeliveryRule]]:
+    """Validate and parse ``[[targets.<name>.rules]]`` entries for all targets.
+
+    Args:
+        targets_cfg: The ``[targets]`` configuration mapping.
+
+    Returns:
+        Mapping of target name to compiled ``DeliveryRule`` instances.
+
+    Raises:
+        ConfigurationError: If rules are configured on an unsupported target type
+                            or fail schema/pattern validation.
+    """
+    target_rules: dict[str, list[DeliveryRule]] = {}
+    for target_id, target_cfg in targets_cfg.items():
+        if not isinstance(target_cfg, Mapping):
+            continue
+        rules_cfg = target_cfg.get('rules')
+        if rules_cfg:
+            target_type = target_cfg.get('type')
+            if target_type not in ('gmail', 'jmap'):
+                raise ConfigurationError(
+                    f"Target '{target_id}': rules are only supported on 'gmail' and 'jmap' targets "
+                    f'(got {target_type!r})'
+                )
+            target_rules[target_id] = parse_rules(rules_cfg, context=f"target '{target_id}'")
+    return target_rules
+
+
+def get_rules_for_delivery(ctx: click.Context, delivery_name: str, target_id: str) -> list[DeliveryRule]:
+    """Return combined target and delivery rules for a delivery.
+
+    Args:
+        ctx: Click command context holding parsed rule mappings in ``ctx.obj``.
+        delivery_name: Delivery or tracked-thread name.
+        target_id: Identifier of the destination target.
+
+    Returns:
+        Combined list of target-level and delivery-level ``DeliveryRule`` objects.
+    """
+    target_rules = ctx.obj.get('target_rules', {}).get(target_id, ())
+    delivery_rules = ctx.obj.get('delivery_rules', {}).get(delivery_name, ())
+    if not target_rules and not delivery_rules:
+        return []
+    return [*target_rules, *delivery_rules]
+
+
+def check_rule_labels(ctx: click.Context, target: Any) -> None:
+    """Make sure a connected target knows every label its rules can apply.
+
+    A rule's labels are only looked up when the rule matches a message. A
+    label that does not exist would therefore stop the target at some later
+    time, so it is reported as soon as the target is connected.
+
+    Args:
+        ctx: Click command context holding parsed rule mappings in ``ctx.obj``.
+        target: Connected target service that the rules deliver to.
+
+    Raises:
+        ConfigurationError: If the target does not have one of the labels.
+    """
+    target_id = target.identifier
+    sources: list[tuple[str, Sequence[DeliveryRule]]] = []
+    target_rules = ctx.obj.get('target_rules', {}).get(target_id)
+    if target_rules:
+        sources.append((f"target '{target_id}'", target_rules))
+    deliveries = ctx.obj.get('deliveries', {})
+    for delivery_name, delivery_rules in ctx.obj.get('delivery_rules', {}).items():
+        delivery = deliveries.get(delivery_name)
+        if delivery is not None and delivery[1].identifier == target_id:
+            sources.append((f"delivery '{delivery_name}'", delivery_rules))
+    for source, rules in sources:
+        labels = list(dict.fromkeys(label for rule in rules for label in rule.labels))
+        try:
+            target.translate_labels(labels)
+        except ConfigurationError as e:
+            raise ConfigurationError(f'Rules for {source}: {e}') from e
+
+
 def get_target(ctx: click.Context, identifier: str) -> Any:
     """Get or create a target service instance by identifier."""
     if identifier in ctx.obj['targets']:
@@ -294,6 +405,7 @@ def get_target(ctx: click.Context, identifier: str) -> Any:
             identifier=identifier,
             details=details,
             interactive=interactive,
+            requires_modify=target_has_rules(config, identifier),
         )
     elif target_type == 'maildir':
         service = get_maildir_target(
@@ -311,6 +423,7 @@ def get_target(ctx: click.Context, identifier: str) -> Any:
             timeout=details.get('timeout', 60),
             reqsession=get_requests_session(),
             message_date=details.get('message_date', DEFAULT_MESSAGE_DATE),
+            find_existing=target_has_rules(config, identifier),
         )
     elif target_type == 'imap':
         service = get_imap_target(
@@ -713,6 +826,7 @@ def deliver_commit(
     was_failing: bool = False,
     bozofilter: set[str] | None = None,
     subfolder: str | None = None,
+    rules: Sequence[DeliveryRule] | None = None,
 ) -> str | None:
     """Deliver a single message to the target.
 
@@ -726,6 +840,7 @@ def deliver_commit(
         was_failing: True if this is a retry of a previously failed delivery.
         bozofilter: Optional set of addresses to skip (from bozofilter).
         subfolder: Optional subfolder for IMAP/Maildir targets.
+        rules: Optional delivery and target rules to evaluate for initial arrival.
 
     Returns:
         The Message-ID of the delivered message on success, None on failure or skip.
@@ -756,10 +871,15 @@ def deliver_commit(
                 )
                 return SKIPPED_BOZOFILTER
 
+        initial_labels: list[str] | None = None
+        if rules:
+            initial_labels = evaluate_rules(rules, msg) or None
+
         if logger.isEnabledFor(logging.DEBUG):
             subject = msg_get_subject(msg) or '(no subject)'
-            if labels:
-                logger.debug(' -> %s (labels: %s)', subject, ', '.join(labels))
+            all_labels: list[str] = [*labels, *(initial_labels or [])]
+            if all_labels:
+                logger.debug(' -> %s (labels: %s)', subject, ', '.join(dict.fromkeys(all_labels)))
             else:
                 logger.debug(' -> %s', subject)
         target.import_message(
@@ -768,6 +888,7 @@ def deliver_commit(
             feed_name=format_key_for_display(feed.feed_key),
             delivery_name=delivery_name,
             subfolder=subfolder,
+            initial_labels=initial_labels,
         )
         feed.mark_successful_delivery(delivery_name, epoch, commit, message=raw_message, was_failing=was_failing)
         return msgid
@@ -1652,10 +1773,19 @@ def map_deliveries(ctx: click.Context, deliveries: dict[str, Any]) -> None:
     summarizers: dict[str, Summarizer] = {}
     summarizer_cfg: dict[str, Any] = ctx.obj.get('config', {}).get('summarizers', {})
     logger.debug('Mapping deliveries to their feeds and targets')
+
+    # Parse and validate target rules
+    targets_cfg = ctx.obj.get('config', {}).get('targets', {})
+    target_rules = parse_target_rules(targets_cfg)
+    delivery_rules: dict[str, list[DeliveryRule]] = {}
+
     # Pre-map deliveries to their feeds and targets for later use.
     for delivery_name, details in deliveries.items():
         mode = details.get('mode', 'message')
+        rules_cfg = details.get('rules')
         if mode == 'digest':
+            if rules_cfg:
+                raise ConfigurationError(f"Delivery '{delivery_name}': rules are not supported on digest deliveries")
             schedules[delivery_name] = DigestSchedule.from_config(delivery_name, details)
         elif mode == 'message':
             digest_keys = [key for key in DIGEST_KEYS if key in details]
@@ -1665,6 +1795,23 @@ def map_deliveries(ctx: click.Context, deliveries: dict[str, Any]) -> None:
                 )
         else:
             raise ConfigurationError(f"Delivery '{delivery_name}': mode must be 'message' or 'digest' (got {mode!r})")
+
+        # Map target
+        target_name = details.get('target', '')
+        if not target_name:
+            logger.critical('No target specified for delivery: %s', delivery_name)
+            raise ConfigurationError(f'No target specified for delivery: {delivery_name}')
+
+        # An unknown target is left to get_target() below, which names it
+        if rules_cfg and target_name in targets_cfg:
+            target_type = targets_cfg[target_name].get('type')
+            if target_type not in ('gmail', 'jmap'):
+                raise ConfigurationError(
+                    f"Delivery '{delivery_name}': rules are only supported on deliveries to 'gmail' and 'jmap' "
+                    f"targets (target '{target_name}' is type {target_type!r})"
+                )
+            delivery_rules[delivery_name] = parse_rules(rules_cfg, context=f"delivery '{delivery_name}'")
+
         # Map feed
         feed = get_feed_for_delivery(details, ctx)
         sname = schedules[delivery_name].summarizer if delivery_name in schedules else None
@@ -1683,11 +1830,7 @@ def map_deliveries(ctx: click.Context, deliveries: dict[str, Any]) -> None:
                     'and lei feeds can hold private mail. Set allow_private_feeds = true in '
                     f'[summarizers.{sname}] if that is fine.'
                 )
-        # Map target
-        target_name = details.get('target', '')
-        if not target_name:
-            logger.critical('No target specified for delivery: %s', delivery_name)
-            raise ConfigurationError(f'No target specified for delivery: {delivery_name}')
+
         target = get_target(ctx, target_name)
         # Extract and validate subfolder
         subfolder = details.get('subfolder')
@@ -1732,6 +1875,8 @@ def map_deliveries(ctx: click.Context, deliveries: dict[str, Any]) -> None:
     ctx.obj['subfolder_templates'] = templates
     ctx.obj['digest_schedules'] = schedules
     ctx.obj['summarizers'] = summarizers
+    ctx.obj['target_rules'] = target_rules
+    ctx.obj['delivery_rules'] = delivery_rules
     if schedules:
         ctx.obj['digest_worker'] = get_digest_worker_mode(ctx.obj.get('config', {}))
 
@@ -1958,6 +2103,7 @@ def retry_all_failed_deliveries(
             target_id = target.identifier
             if target_id in failed_targets:
                 continue
+            rules = get_rules_for_delivery(ctx, delivery_name, target_id)
             with record_target_failure(failed_targets, target_id, 'retrying delivery'):
                 deliver_commit(
                     delivery_name,
@@ -1969,6 +2115,7 @@ def retry_all_failed_deliveries(
                     was_failing=True,
                     bozofilter=bozo_set,
                     subfolder=subfolder,
+                    rules=rules,
                 )
 
 
@@ -2325,6 +2472,7 @@ def run_locked_pull(
                 catch=(Exception,),
             ):
                 target_service.connect()
+                check_rule_labels(ctx, target_service)
             if target_name in failed_targets:
                 continue
 
@@ -2347,6 +2495,7 @@ def run_locked_pull(
                 if consecutive_failures >= 5:
                     logger.error('Aborting deliveries to target "%s" due to repeated failures.', target_name)
                     break
+                rules = get_rules_for_delivery(ctx, dname, target_name)
                 msgid: str | None = None
                 with record_target_failure(failed_targets, target_name, 'delivering'):
                     msgid = deliver_commit(
@@ -2359,6 +2508,7 @@ def run_locked_pull(
                         was_failing=False,
                         bozofilter=bozo_set,
                         subfolder=subfolder,
+                        rules=rules,
                     )
                 if target_name in failed_targets:
                     break
@@ -2788,6 +2938,8 @@ def map_tracked_threads(ctx: click.Context) -> list[str]:
 
     feeds = ctx.obj.get('feeds', {})
     deliveries = ctx.obj.get('deliveries', {})
+    if 'target_rules' not in ctx.obj:
+        ctx.obj['target_rules'] = parse_target_rules(ctx.obj.get('config', {}).get('targets', {}))
     mapped: list[str] = []
 
     for tracked in active:
@@ -2862,12 +3014,20 @@ def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels:
         logger.info('Aborted.')
         return
 
-    # Resolve target and validate connectivity/labels before creating lei search or manifest state
+    # Resolve target and validate rules, connectivity, and labels before creating lei search or manifest state
     try:
+        ctx.obj['target_rules'] = parse_target_rules(targets)
         target_service = get_target(ctx, target)
 
         if labels:
             labels_list = parse_labels(labels)
+            if not labels_list:
+                logger.critical('No valid labels specified in --labels.')
+                raise click.Abort()
+            for label in labels_list:
+                if '%' in label:
+                    logger.critical('strftime templates in labels are not supported (got %s)', label)
+                    raise click.Abort()
         else:
             labels_list = target_service.DEFAULT_LABELS
 
@@ -2875,6 +3035,7 @@ def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels:
             target_service.connect()
             if labels_list and hasattr(target_service, 'translate_labels'):
                 target_service.translate_labels(labels_list)
+            check_rule_labels(ctx, target_service)
         except (AuthenticationError, ConfigurationError):
             raise
         except Exception as e:
@@ -2953,6 +3114,7 @@ def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels:
         logger.info('Delivering %d messages to target...', len(commits))
 
         bozo_set = ctx.obj.get('bozofilter', set())
+        rules = get_rules_for_delivery(ctx, thread.track_id, target)
         delivered = 0
         for idx, commit in enumerate(commits):
             try:
@@ -2965,6 +3127,7 @@ def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels:
                     labels_list,
                     was_failing=False,
                     bozofilter=bozo_set,
+                    rules=rules,
                 )
             except (AuthenticationError, ConfigurationError):
                 # Keep unattempted commits recoverable on subsequent pulls before aborting

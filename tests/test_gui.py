@@ -25,6 +25,7 @@ from korgalore.google_creds import CommandCredentials, OAuthFileCredentials
 from korgalore.gui import target_can_reauthenticate
 from korgalore.imap_target import ImapTarget
 from korgalore.jmap_target import JmapTarget
+from tests.digest_helpers import make_ctx
 from tests.gui_helpers import make_app
 
 if TYPE_CHECKING:
@@ -453,3 +454,39 @@ class TestTargetCanReauthenticate:
         assert app.auth_needed_target is None
         assert statuses == ['Syncing...', 'Auth failed: work']
         assert mock_glib.idle_add.call_count == 2  # only item_sync disable/re-enable
+
+    def test_run_authenticate_uses_modify_scope_for_target_rules_without_deliveries(self, tmp_path: Path) -> None:
+        """_run_authenticate() constructs GmailTarget with requires_modify when only target rules exist."""
+        ctx = make_ctx(
+            {
+                'config': {
+                    'targets': {
+                        'work': {
+                            'type': 'gmail',
+                            'credentials': str(tmp_path / 'creds.json'),
+                            'rules': [{'recipient': 'me@example.com', 'labels': ['INBOX']}],
+                        }
+                    },
+                    'deliveries': {},
+                },
+                'targets': {},
+                'gui_mode': True,
+            }
+        )
+        app = make_app(sync_interval=300)
+        app.ctx = ctx
+        app.auth_needed_target = 'work'
+        app.item_auth = MagicMock()
+
+        with (
+            patch('korgalore.cli.get_xdg_config_dir', return_value=tmp_path),
+            patch('korgalore.gmail_target.GmailTarget.reauthenticate') as mock_reauth,
+            patch.object(app, 'update_status'),
+            patch('korgalore.gui.GLib'),
+        ):
+            app._run_authenticate()
+
+        mock_reauth.assert_called_once()
+        target = ctx.obj['targets']['work']
+        assert isinstance(target, GmailTarget)
+        assert target.requires_modify is True

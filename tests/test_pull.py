@@ -23,6 +23,7 @@ from google.auth.exceptions import TransportError
 from korgalore import AuthenticationError, ConfigurationError, GitError, PublicInboxError, RemoteError, StateError
 from korgalore.cli import (
     SKIPPED_NOOP_COMMIT,
+    check_rule_labels,
     deliver_commit,
     get_lore_node,
     perform_pull,
@@ -676,3 +677,198 @@ class TestRetryNoopDoesNotRewindPointer:
 
         assert result == SKIPPED_NOOP_COMMIT
         feed.mark_successful_delivery.assert_called_once_with('test-delivery', 0, 'abc123', was_failing=True)
+
+
+class TestDeliveryRulesExecution:
+    """Tests for evaluating rules and passing initial_labels during deliver_commit and pull."""
+
+    def test_deliver_commit_passes_initial_labels_when_rule_matches(self) -> None:
+        from korgalore.rules import parse_rules
+
+        feed = MagicMock()
+        feed.feed_key = 'lkml'
+        feed.is_noop_commit.return_value = False
+        feed.get_message_at_commit.return_value = (
+            b'From: alice@example.com\r\nTo: bob@kernel.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody'
+        )
+        target = MagicMock()
+        rules = parse_rules([{'recipient': 'bob@kernel.org', 'labels': ['INBOX']}], "delivery 'd'")
+
+        deliver_commit('d', target, feed, 0, 'commit1', ['Lists/LKML'], rules=rules)
+
+        assert target.import_message.call_args.kwargs['initial_labels'] == ['INBOX']
+
+    def test_deliver_commit_passes_none_when_rule_does_not_match(self) -> None:
+        from korgalore.rules import parse_rules
+
+        feed = MagicMock()
+        feed.feed_key = 'lkml'
+        feed.is_noop_commit.return_value = False
+        feed.get_message_at_commit.return_value = (
+            b'From: alice@example.com\r\nTo: list@vger.kernel.org\r\nMessage-ID: <m2@example.org>\r\n\r\nBody'
+        )
+        target = MagicMock()
+        rules = parse_rules([{'recipient': 'bob@kernel.org', 'labels': ['INBOX']}], "delivery 'd'")
+
+        deliver_commit('d', target, feed, 0, 'commit2', ['Lists/LKML'], rules=rules)
+
+        assert target.import_message.call_args.kwargs['initial_labels'] is None
+
+    def test_perform_pull_and_retry_combine_target_and_delivery_rules(self) -> None:
+        from korgalore.cli import retry_all_failed_deliveries
+        from korgalore.rules import parse_rules
+
+        feed = _make_feed('lkml')
+        feed.is_noop_commit.return_value = False
+        feed.get_message_at_commit.return_value = (
+            b'From: dev@example.org\r\n'
+            b'To: me@kernel.org\r\n'
+            b'Subject: [PATCH] Fix bug\r\n'
+            b'Message-ID: <patch@example.org>\r\n\r\nBody'
+        )
+        feed.get_failed_commits_for_delivery.return_value = []
+        feed.get_latest_commits_for_delivery.return_value = [(0, 'c1')]
+
+        tracked_feed = _make_feed('track-abc')
+        tracked_feed.is_noop_commit.return_value = False
+        tracked_feed.get_message_at_commit.return_value = (
+            b'From: dev@example.org\r\nTo: me@kernel.org\r\nMessage-ID: <reply@example.org>\r\n\r\nBody'
+        )
+        tracked_feed.get_failed_commits_for_delivery.return_value = [(0, 'retry-1')]
+        tracked_feed.get_latest_commits_for_delivery.return_value = [(0, 'c2')]
+
+        target = MagicMock()
+        target.identifier = 'personal'
+        target_rules = parse_rules([{'recipient': 'me@kernel.org', 'labels': ['INBOX']}], "target 'personal'")
+        delivery_rules = parse_rules([{'subject': 'PATCH', 'labels': ['Patches']}], "delivery 'd-lkml'")
+
+        ctx = make_ctx(
+            {
+                'config': {'deliveries': {'d-lkml': {}, 'track-abc': {}}},
+                'feeds': {'lkml': feed, 'track-abc': tracked_feed},
+                'deliveries': {
+                    'd-lkml': (feed, target, ['Lists/LKML'], None),
+                    'track-abc': (tracked_feed, target, ['Tracked'], None),
+                },
+                'target_rules': {'personal': target_rules},
+                'delivery_rules': {'d-lkml': delivery_rules},
+                'targets': {'personal': target},
+                'bozofilter': set(),
+                'hide_bar': True,
+            }
+        )
+
+        retry_all_failed_deliveries(ctx)
+        assert target.import_message.call_args.kwargs['initial_labels'] == ['INBOX']
+
+        target.import_message.reset_mock()
+        tracked_feed.get_failed_commits_for_delivery.return_value = []
+        with (
+            patch('korgalore.cli.map_deliveries'),
+            patch('korgalore.cli.map_tracked_threads'),
+            patch('korgalore.cli.lock_all_feeds'),
+            patch('korgalore.cli.unlock_all_feeds'),
+            patch('korgalore.cli.retry_all_failed_deliveries'),
+            patch('korgalore.cli.update_tracked_thread_activity'),
+            patch('korgalore.cli.close_requests_session'),
+            patch('korgalore.cli.get_tracking_manifest'),
+        ):
+            perform_pull(ctx, no_update=True, force=True, delivery_name=None)
+
+        calls = target.import_message.call_args_list
+        assert [c.kwargs['delivery_name'] for c in calls] == ['d-lkml', 'track-abc']
+        assert calls[0].kwargs['initial_labels'] == ['INBOX', 'Patches']
+        assert calls[1].kwargs['initial_labels'] == ['INBOX']
+
+
+def _picky_target(identifier: str, known: set[str]) -> MagicMock:
+    """A target whose translate_labels() rejects every label it does not know."""
+
+    def translate(labels: list[str]) -> list[str]:
+        for label in labels:
+            if label not in known:
+                raise ConfigurationError(f"Label '{label}' not found")
+        return labels
+
+    target = MagicMock()
+    target.identifier = identifier
+    target.translate_labels.side_effect = translate
+    return target
+
+
+class TestRuleLabelsCheckedAtConnect:
+    """A rule's labels are only used when the rule matches, which can be days later.
+
+    Without an early check, a typo in a rule would stop its target at some
+    random time, on the first message that happens to match.
+    """
+
+    @pytest.mark.parametrize(
+        ('target_rules', 'delivery_rules', 'named'),
+        [
+            ({'t1': [{'labels': ['Typo']}]}, {}, "target 't1'"),
+            ({}, {'d1': [{'labels': ['INBOX']}, {'labels': ['Typo']}]}, "delivery 'd1'"),
+        ],
+        ids=['target-rule', 'delivery-rule'],
+    )
+    def test_unknown_label_names_its_source(
+        self, target_rules: dict[str, Any], delivery_rules: dict[str, Any], named: str
+    ) -> None:
+        from korgalore.rules import parse_rules
+
+        target = _picky_target('t1', {'INBOX'})
+        ctx = make_ctx(
+            {
+                'deliveries': {'d1': (MagicMock(), target, [], None)},
+                'target_rules': {k: parse_rules(v, 'test') for k, v in target_rules.items()},
+                'delivery_rules': {k: parse_rules(v, 'test') for k, v in delivery_rules.items()},
+            }
+        )
+
+        with pytest.raises(ConfigurationError, match=f"{named}: Label 'Typo' not found"):
+            check_rule_labels(ctx, target)
+
+    def test_rules_of_other_targets_are_not_checked(self) -> None:
+        """Labels are per account, so one target must not answer for another's rules."""
+        from korgalore.rules import parse_rules
+
+        target = _picky_target('t1', {'INBOX'})
+        other = _picky_target('t2', {'Elsewhere'})
+        rules = parse_rules([{'labels': ['Elsewhere']}], 'test')
+        ctx = make_ctx(
+            {
+                'deliveries': {'d2': (MagicMock(), other, [], None)},
+                'target_rules': {'t2': rules},
+                'delivery_rules': {'d2': rules},
+            }
+        )
+
+        check_rule_labels(ctx, target)
+
+        target.translate_labels.assert_not_called()
+
+    def test_pull_fails_target_before_delivering(self, pull_env: MagicMock) -> None:
+        """The pull stops the target up front, and other targets still get their mail."""
+        from korgalore.rules import parse_rules
+
+        feed1 = _make_feed('feed1')
+        feed2 = _make_feed('feed2')
+        good = _picky_target('good', set())
+        bad = _picky_target('bad', {'INBOX'})
+        ctx = make_ctx(
+            {
+                'config': {'deliveries': {'d1': {}, 'd2': {}}},
+                'feeds': {'feed1': feed1, 'feed2': feed2},
+                'deliveries': {'d1': (feed1, good, [], None), 'd2': (feed2, bad, [], None)},
+                'targets': {'good': good, 'bad': bad},
+                'target_rules': {'bad': parse_rules([{'labels': ['Typo']}], 'test')},
+                'bozofilter': set(),
+                'hide_bar': True,
+            }
+        )
+
+        changes, _ = perform_pull(ctx, no_update=False, force=False, delivery_name=None)
+
+        assert changes == {'d1': 1}
+        assert isinstance(ctx.obj['failed_targets']['bad'], ConfigurationError)
+        assert [call.args[0] for call in pull_env.call_args_list] == ['d1']

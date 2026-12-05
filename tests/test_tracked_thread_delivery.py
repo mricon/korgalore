@@ -93,6 +93,55 @@ class TestTrackedThreadDeliveryTuple:
         _, _, labels, _ = deliveries[tracked.track_id]
         assert labels == ['patch-review', 'urgent']
 
+    def test_target_rules_loaded_without_static_deliveries(self, tmp_path: Path) -> None:
+        """Tracked threads get Gmail modify scope and parsed target_rules without static deliveries."""
+        now = datetime.now(UTC)
+        tracked = TrackedThread(
+            track_id='track-rule1',
+            msgid='<rule@example.com>',
+            subject='Rule test',
+            target='personal',
+            labels=['Tracked'],
+            lei_path=tmp_path / 'lei-rule1',
+            created=now,
+            last_update=now,
+            last_new_message=now,
+            status=TrackStatus.ACTIVE,
+            message_count=1,
+        )
+        ctx = make_ctx(
+            {
+                'config': {
+                    'targets': {
+                        'personal': {
+                            'type': 'gmail',
+                            'credentials': 'creds.json',
+                            'rules': [{'recipient': 'me@kernel.org', 'labels': ['INBOX']}],
+                        }
+                    },
+                    'deliveries': {},
+                },
+                'targets': {},
+                'feeds': {},
+                'deliveries': {},
+                'data_dir': tmp_path / 'kgl-test',
+            }
+        )
+        manifest = MagicMock()
+        manifest.check_and_expire_threads.return_value = []
+        manifest.get_active_threads.return_value = [tracked]
+        with (
+            patch('korgalore.cli.get_tracking_manifest', return_value=manifest),
+            patch('korgalore.cli.LeiFeed', return_value=MagicMock()),
+            patch('korgalore.cli.get_xdg_config_dir', return_value=tmp_path),
+        ):
+            map_tracked_threads(ctx)
+
+        _, target, _, _ = ctx.obj['deliveries'][tracked.track_id]
+        assert isinstance(target, GmailTarget)
+        assert target.requires_modify is True
+        assert len(ctx.obj['target_rules']['personal']) == 1
+
 
 class TestTrackAddPreFlightAndFailureHandling:
     """Tests for pre-flight validation and mid-loop failure handling in track_add."""
@@ -158,9 +207,40 @@ class TestTrackAddPreFlightAndFailureHandling:
         mock_close.assert_called_once_with()
         assert obj['targets'] == {}
 
+    def test_unknown_rule_label_aborts_before_lei_search(self, tmp_path: Path) -> None:
+        """A tracked thread uses its target's rules, so their labels are checked up front too."""
+
+        def translate(labels: list[str]) -> list[str]:
+            if 'Typo' in labels:
+                raise ConfigurationError("Label 'Typo' not found")
+            return labels
+
+        target = MagicMock(spec=GmailTarget)
+        target.identifier = 'personal'
+        target.DEFAULT_LABELS = ['INBOX']
+        target.translate_labels.side_effect = translate
+        manifest = MagicMock()
+        manifest.get_thread_by_msgid.return_value = None
+
+        obj = self.make_ctx_obj(tmp_path)
+        obj['config']['targets']['personal']['rules'] = [{'labels': ['Typo']}]
+        obj['targets'] = {'personal': target}
+
+        with (
+            patch('korgalore.cli.get_tracking_manifest', return_value=manifest),
+            patch('korgalore.cli.create_lei_thread_search') as mock_create,
+            patch('korgalore.cli.close_requests_session'),
+        ):
+            res = CliRunner().invoke(track_add, ['--target', 'personal', 'test@example.com'], obj=obj)
+
+        assert res.exit_code == 1
+        mock_create.assert_not_called()
+        manifest.add_thread.assert_not_called()
+
     def test_mid_loop_auth_error_records_remaining_commits_as_failed(self, tmp_path: Path) -> None:
         """Auth failure mid-delivery marks unattempted commits failed and initializes feed state."""
         target = MagicMock(spec=GmailTarget)
+        target.identifier = 'personal'
         target.DEFAULT_LABELS = ['INBOX']
         manifest = MagicMock()
         manifest.get_thread_by_msgid.return_value = None

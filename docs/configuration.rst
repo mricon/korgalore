@@ -437,11 +437,15 @@ Gmail Target Parameters
   ``token``. It is split like a shell command line, and ``$VARS`` and a
   leading ``~`` are expanded, but no shell runs it. The bearer token returned by the command must carry the OAuth
   scopes required by korgalore (``https://www.googleapis.com/auth/gmail.labels``
-  and ``https://www.googleapis.com/auth/gmail.insert``).
+  and ``https://www.googleapis.com/auth/gmail.insert``, plus
+  ``https://www.googleapis.com/auth/gmail.modify`` when
+  `Conditional Delivery Rules`_ are configured).
 * ``message_date``: (Optional) ``'date'``, ``'received'`` or ``'import'``
   (default: ``'date'``). See `Message Dates`_
 * ``never_mark_spam``: (Optional) Set to ``true`` to stop Gmail from putting
   imported messages in Spam (default: ``false``).
+* ``rules``: (Optional) Conditional initial-arrival rules
+  (``[[targets.<name>.rules]]``). See `Conditional Delivery Rules`_
 
 Maildir Target Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -515,6 +519,8 @@ JMAP Target Parameters
 * ``timeout``: (Optional) Request timeout in seconds (default: ``60``)
 * ``message_date``: (Optional) ``'date'``, ``'received'`` or ``'import'``
   (default: ``'date'``). See `Message Dates`_
+* ``rules``: (Optional) Conditional initial-arrival rules
+  (``[[targets.<name>.rules]]``). See `Conditional Delivery Rules`_
 
 .. important::
    Either ``token`` or ``token_file`` must be provided.
@@ -759,6 +765,92 @@ Example with date-based archiving (Maildir only):
    feed = 'lkml'
    target = 'archive'
    subfolder = '%Y/%m'  # Results in ~/Mail/Archive/2026/01
+
+.. _conditional-delivery-rules:
+
+Conditional Delivery Rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Targets and message-mode deliveries can define ``[[targets.<name>.rules]]``
+and ``[[deliveries.<name>.rules]]`` tables to attach extra labels (such as
+``'INBOX'``) **only on initial arrival** of a message:
+
+.. code-block:: toml
+
+   [[targets.personal.rules]]
+   recipient = ['alice@example.com', '@example-team.org']
+   not_from = 'noreply@bots.example.org'
+   labels = ['INBOX']
+
+   [deliveries.lkml]
+   feed = 'lkml'
+   target = 'personal'
+   labels = ['Lists/LKML', 'UNREAD']
+
+   [[deliveries.lkml.rules]]
+   subject = '\[PATCH'
+   not_subject = '\[RFC'
+   header = { List-Id = '<linux-kernel\.vger\.kernel\.org>' }
+   labels = ['Inbox/Patches']
+
+On stateful targets (Gmail and JMAP), rule labels are applied only when the
+message's ``Message-ID`` is not already present in the mailbox. If a delayed
+copy or cross-posted mirror arrives later, korgalore adds only any missing
+literal ``labels`` and does not re-apply rule labels, so messages you already
+archived or read stay archived. See :doc:`target-quirks` for why a delayed
+copy would otherwise bring them back. Using rules with a Gmail target requires the
+``gmail.modify`` OAuth scope (run ``kgl auth <target>`` to upgrade, or ensure
+tokens returned by ``token_command`` include ``gmail.modify``). Rules are
+supported on Gmail and JMAP targets; defining rules on IMAP, Maildir, pipe, or
+dummy targets raises a configuration error. Rules are not supported on digest
+deliveries or ``kgl yank``.
+
+A JMAP message must be in at least one folder. A delivery to a JMAP target
+without ``labels`` therefore puts new messages that match no rule in
+``INBOX``. This only applies to new messages: korgalore never adds this
+``INBOX`` to a message that is already in the mailbox.
+
+For Gmail triage, two common patterns work well:
+
+* **Unread feed folders** (recommended for tracking mailing lists): keep
+  ``labels = ['Lists/<name>', 'UNREAD']`` on the delivery and use rule
+  ``labels = ['INBOX']`` so all matching mail promotes to your inbox while other
+  list messages stay unread in their list folders.
+* **Quiet read feed folders**: keep ``labels = ['Lists/<name>']`` without
+  ``'UNREAD'`` on the delivery and set ``labels = ['INBOX', 'UNREAD']`` in the
+  rule so only rule-matching messages arrive unread in your inbox.
+
+Keep ``'UNREAD'`` consistent across cross-posted feeds targeting the same Gmail
+account. Korgalore preserves ``'UNREAD'`` across feeds within a single
+``kgl pull`` run, and never re-adds ``'UNREAD'`` when updating labels on an
+existing message; however, across separate pulls, Gmail's duplicate import
+clears ``'UNREAD'`` if another feed omits ``'UNREAD'`` and imports first (see
+:doc:`target-quirks`).
+
+Rule fields within a rule combine with logical ``AND`` (a rule with only
+``labels`` and no matchers matches every message), while items in a list matcher
+combine with ``OR``. If multiple rules match, their ``labels`` are combined in
+order.
+
+Rule keys:
+
+* ``labels`` (required): Non-empty list of labels/folders to apply on initial
+  arrival (``%`` strftime patterns are not allowed). They must exist in the
+  account: korgalore checks them when it connects, and a missing one stops
+  deliveries to that target until you create it or fix the rule
+* ``recipient``, ``to``, ``cc``, ``from``: Case-insensitive exact email address
+  (``user@example.com``) or exact domain (``@example.com``, which does not
+  cover ``sub.example.com``), matched against parsed addresses in ``To``/``Cc``/``Resent-To``/``Resent-Cc`` (for ``recipient``),
+  ``To``/``Resent-To`` (for ``to``), ``Cc``/``Resent-Cc`` (for ``cc``), or
+  ``From`` (for ``from``)
+* ``not_recipient``, ``not_to``, ``not_cc``, ``not_from``: Negative versions of
+  ``recipient``, ``to``, ``cc`` and ``from``. They check the same headers, and
+  the rule matches only if none of the addresses there match
+* ``subject``, ``not_subject``: Case-insensitive regular expression (string or
+  non-empty list of strings) matched against the decoded ``Subject`` header
+* ``header``: Table mapping header names to a case-insensitive regular
+  expression or non-empty list of regular expressions, matched against all
+  instances of each named header
 
 Digest Deliveries
 ~~~~~~~~~~~~~~~~~

@@ -30,6 +30,9 @@ existing message and reports no error. Google does not document this.
   not include ``UNREAD``, Gmail marks the message as read, even if it was
   unread before.
 
+Korgalore's :ref:`conditional-delivery-rules` exist because of this: a
+rule's labels are applied only when a message first arrives.
+
 Tested on 2026-11-30 (three imports of one Message-ID, two different
 bodies) and on 2026-12-05 (one import with ``[A, UNREAD]``, then one with
 ``[INBOX, B]``: the message ended up with ``A``, ``B`` and ``INBOX``, and
@@ -43,7 +46,8 @@ these, it can import messages and manage labels, but it **cannot list,
 search or read messages**. That means:
 
 * It cannot check whether a Message-ID is already in the mailbox. That
-  needs ``gmail.modify`` (or a scope that can read).
+  needs ``gmail.modify`` (or a scope that can read), so korgalore asks for
+  ``gmail.modify`` when a target has :ref:`conditional-delivery-rules`.
 * The answer to an import does not include the labels the message ended up
   with. To see the result of a test, look in the Gmail web interface.
 

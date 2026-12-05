@@ -43,7 +43,9 @@ stdout. Mutually exclusive with both \fBcredentials\fR and \fBtoken\fR.
 It is split like a shell command line, and \fI$VARS\fR and a leading
 \fI~\fR are expanded, but no shell runs it. The bearer token must carry the OAuth scopes required by
 korgalore (\fIhttps://www.googleapis.com/auth/gmail.labels\fR and
-\fIhttps://www.googleapis.com/auth/gmail.insert\fR).
+\fIhttps://www.googleapis.com/auth/gmail.insert\fR, plus
+\fIhttps://www.googleapis.com/auth/gmail.modify\fR when \fBrules\fR are
+configured).
 .TP
 .B message_date
 (Optional) The date that Gmail keeps for each message. \fI'date'\fR and
@@ -55,6 +57,10 @@ Default: \fI'date'\fR.
 .B never_mark_spam
 (Optional) Set to \fItrue\fR to stop Gmail from putting imported messages
 in Spam. Default: \fIfalse\fR.
+.TP
+.B rules
+(Optional) Conditional initial-arrival rules (\fB[[targets.<name>.rules]]\fR).
+See \fBrules\fR under \fB[deliveries.<name>]\fR.
 .RE
 .PP
 .B Maildir Targets
@@ -144,6 +150,10 @@ must be provided.
 .B message_date
 (Optional) The date that the server keeps for each message. See
 \fBMESSAGE DATES\fR. Default: \fI'date'\fR.
+.TP
+.B rules
+(Optional) Conditional initial-arrival rules (\fB[[targets.<name>.rules]]\fR).
+See \fBrules\fR under \fB[deliveries.<name>]\fR.
 .RE
 .PP
 .B Pipe Targets
@@ -198,6 +208,26 @@ and refreshed before each GUI sync.
 .PP
 Ignored for Gmail, JMAP, and pipe targets.
 .RE
+.TP
+.B rules
+(Optional, target or message delivery) An array of rule tables
+(\fB[[targets.<name>.rules]]\fR or \fB[[deliveries.<name>.rules]]\fR)
+whose \fBlabels\fR are applied only on initial arrival of a Message-ID
+in stateful targets (Gmail and JMAP), preventing delayed copies or
+cross-posts from resurfacing already archived messages. Requires
+\fBgmail.modify\fR on Gmail targets (including tokens issued by
+\fBtoken_command\fR) and is not supported with
+\fImode = 'digest'\fR. Supported Gmail setups include unread feed folders
+(\fIlabels = ['Lists/Name', 'UNREAD']\fR with rule \fIlabels = ['INBOX']\fR)
+or quiet feed folders (\fIlabels = ['Lists/Name']\fR with rule
+\fIlabels = ['INBOX', 'UNREAD']\fR); keep \fIUNREAD\fR consistent across
+cross-posted feeds targeting the same Gmail account. Supported matchers
+(combined with AND across fields, OR within list values) are
+\fBrecipient\fR, \fBto\fR, \fBcc\fR, \fBfrom\fR, \fBnot_recipient\fR,
+\fBnot_to\fR, \fBnot_cc\fR,
+\fBnot_from\fR (case-insensitive exact address or \fI@domain\fR),
+\fBsubject\fR, \fBnot_subject\fR (case-insensitive regex),
+and \fBheader\fR (table mapping header name to regex or list of regexes).
 .TP
 .B mode
 (Optional) \fImessage\fR (the default) delivers every message.
