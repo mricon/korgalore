@@ -404,3 +404,16 @@ class JmapTarget:
         """
         mailboxes = self.list_mailboxes()
         return [{'name': mb['name'], 'id': mb['id']} for mb in mailboxes]
+
+    def translate_labels(self, labels: list[str]) -> list[str]:
+        """Translate folder/label names to JMAP mailbox IDs.
+
+        Delegates to ``translate_folders`` for uniform target interface compatibility.
+
+        Args:
+            labels: List of mailbox/folder names to translate.
+
+        Returns:
+            List of corresponding JMAP mailbox IDs.
+        """
+        return self.translate_folders(labels)

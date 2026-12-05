@@ -64,11 +64,9 @@ class GmailTarget:
         self._label_map: dict[str, str] | None = None
 
     @property
-    def needs_auth(self) -> bool:
-        """Check if this target needs an interactive login."""
-        # Only OAuthFileCredentials can run a browser login. For the others,
-        # asking for one would only send the user into a flow that cannot help.
-        return isinstance(self.creds, OAuthFileCredentials) and self.creds.needs_auth
+    def can_reauthenticate(self) -> bool:
+        """Return True if target credentials support interactive reauthentication."""
+        return isinstance(self.creds, OAuthFileCredentials)
 
     def connect(self) -> None:
         """Establish connection to the Gmail API service.

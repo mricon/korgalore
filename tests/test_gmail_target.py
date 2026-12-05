@@ -60,20 +60,6 @@ class TestGmailTargetInit:
         assert target.creds is mock_creds
         assert target.service is None
 
-    @pytest.mark.parametrize(
-        ('creds', 'expected'),
-        [
-            (MagicMock(spec=OAuthFileCredentials, needs_auth=True), True),
-            (MagicMock(spec=OAuthFileCredentials, needs_auth=False), False),
-            # A token command can fail, but no browser login can fix it.
-            (MagicMock(spec=CommandCredentials), False),
-        ],
-        ids=['oauth-needs-auth', 'oauth-ok', 'command'],
-    )
-    def test_needs_auth(self, creds: MagicMock, expected: bool) -> None:
-        """The GUI shows its login button only for credentials that can log in."""
-        assert GmailTarget('test', creds=creds).needs_auth is expected
-
     def test_invalid_message_date_raises(self) -> None:
         with pytest.raises(ConfigurationError, match='invalid message_date'):
             make_target(message_date='sender')
@@ -434,7 +420,11 @@ class TestMakeGmailCredentials:
         mock_credentials.from_authorized_user_file.return_value = MagicMock(valid=True)
 
         creds = make_gmail_credentials('personal', {'credentials': str(tmp_path / 'creds.json')}, tmp_path)
+        assert isinstance(creds, OAuthFileCredentials)
+        valid_before = creds.valid
+        assert not valid_before
+        creds.refresh(None)
+        assert creds.valid
 
         mock_credentials.from_authorized_user_file.assert_called_once_with(str(default_token))
-        assert isinstance(creds, OAuthFileCredentials)
         assert creds._scopes == SCOPES

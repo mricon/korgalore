@@ -283,6 +283,49 @@ class TestGetFailedCommits:
         assert mock_feed.get_failed_commits_for_delivery('test-delivery') == [(0, 'abc123'), (1, 'def456')]
 
 
+class TestHasPendingCommits:
+    """Tests for pure-JSON has_pending_commits method."""
+
+    def test_returns_false_without_state_files_or_git(self, mock_feed: PIFeed, temp_feed_dir: Path) -> None:
+        """Missing state files return False with no file creation or git subprocesses."""
+        with patch('korgalore.pi_feed.run_git_command') as mock_git:
+            assert not mock_feed.has_pending_commits('test-delivery')
+        mock_git.assert_not_called()
+        assert not (temp_feed_dir / 'korgalore.test-delivery.info').exists()
+        assert not (temp_feed_dir / 'korgalore.feed').exists()
+
+    def test_same_commit_returns_false_even_with_failed_file(self, mock_feed: PIFeed, temp_feed_dir: Path) -> None:
+        """Matching pointer and feed commit returns False; failed retries run separately."""
+        (temp_feed_dir / 'korgalore.feed').write_text(json.dumps({'epochs': {'0': {'latest_commit': 'aaa111'}}}))
+        (temp_feed_dir / 'korgalore.test-delivery.info').write_text(json.dumps({'epochs': {'0': {'last': 'aaa111'}}}))
+        write_state(
+            temp_feed_dir / 'korgalore.test-delivery.failed',
+            [(0, 'abc123', OLD, 1)],
+        )
+        assert not mock_feed.has_pending_commits('test-delivery')
+
+    def test_lagging_commit_returns_true(self, mock_feed: PIFeed, temp_feed_dir: Path) -> None:
+        """Returns True when feed latest_commit differs from delivery last commit."""
+        (temp_feed_dir / 'korgalore.feed').write_text(json.dumps({'epochs': {'0': {'latest_commit': 'bbb222'}}}))
+        (temp_feed_dir / 'korgalore.test-delivery.info').write_text(json.dumps({'epochs': {'0': {'last': 'aaa111'}}}))
+        assert mock_feed.has_pending_commits('test-delivery')
+
+    @pytest.mark.parametrize('content', ['{not json', '{"epochs": {}}'], ids=['bad-json', 'no-epochs'])
+    def test_corrupt_feed_state_returns_true(self, mock_feed: PIFeed, temp_feed_dir: Path, content: str) -> None:
+        """A corrupt feed state must not crash the pull; let the delivery look at git instead."""
+        (temp_feed_dir / 'korgalore.feed').write_text(content)
+        (temp_feed_dir / 'korgalore.test-delivery.info').write_text(json.dumps({'epochs': {'0': {'last': 'aaa111'}}}))
+        assert mock_feed.has_pending_commits('test-delivery')
+
+    def test_newer_feed_epoch_returns_true(self, mock_feed: PIFeed, temp_feed_dir: Path) -> None:
+        """Returns True when feed highest epoch exceeds delivery highest epoch."""
+        (temp_feed_dir / 'korgalore.feed').write_text(
+            json.dumps({'epochs': {'0': {'latest_commit': 'aaa111'}, '1': {'latest_commit': 'ccc333'}}})
+        )
+        (temp_feed_dir / 'korgalore.test-delivery.info').write_text(json.dumps({'epochs': {'0': {'last': 'aaa111'}}}))
+        assert mock_feed.has_pending_commits('test-delivery')
+
+
 class TestCleanupFailedState:
     """Tests for cleanup_failed_state function."""
 

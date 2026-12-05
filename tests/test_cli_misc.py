@@ -10,14 +10,16 @@ noise into somebody's debug log.
 """
 
 import io
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import click
 import pytest
 from click.testing import CliRunner
 
 from korgalore import AuthenticationError, format_key_for_display
-from korgalore.cli import auth, get_target, progress_file
+from korgalore.cli import auth, get_target, progress_file, pull
+from korgalore.gmail_target import GmailTarget, make_gmail_credentials
 from tests.digest_helpers import make_ctx
 
 
@@ -78,6 +80,47 @@ def test_hidden_bar_writes_nothing_to_stdout(capsys: pytest.CaptureFixture[str])
     # stream is what keeps it off the user's terminal, so check it landed here.
     assert isinstance(stream, io.StringIO)
     assert 'Hiding' in stream.getvalue()
+
+
+def test_pull_token_command_nonexistent_executable_aborts() -> None:
+    runner = CliRunner()
+    mock_feed = MagicMock()
+    mock_feed.feed_key = 'test-feed'
+    mock_feed.get_latest_commits_for_delivery.return_value = [(0, 'deadbeef')]
+    mock_feed.is_noop_commit.return_value = False
+    mock_feed.get_message_at_commit.return_value = b'From: test@example.com\n\nBody\n'
+
+    creds = make_gmail_credentials(
+        'test-target',
+        {'token_command': '/nonexistent/korgalore-auth-token'},
+        Path('/nonexistent/korgalore'),
+    )
+    target = GmailTarget('test-target', creds)
+
+    ctx_obj = {
+        'config': {
+            'targets': {'test-target': {'type': 'gmail', 'token_command': '/nonexistent/korgalore-auth-token'}},
+            'deliveries': {'test-deliv': {'target': 'test-target', 'feeds': ['test-feed']}},
+        },
+        'feeds': {'test-feed': mock_feed},
+        'deliveries': {'test-deliv': (mock_feed, target, ['INBOX'], None)},
+        'targets': {'test-target': target},
+        'bozofilter': set(),
+        'hide_bar': True,
+    }
+
+    with (
+        patch('korgalore.cli.map_deliveries'),
+        patch('korgalore.cli.map_tracked_threads'),
+        patch('korgalore.cli.retry_all_failed_deliveries'),
+    ):
+        res = runner.invoke(pull, ['--no-update', '--force'], obj=ctx_obj)
+        assert res.exit_code == 1
+        assert res.exception is not None
+        assert isinstance(res.exception, SystemExit)
+        mock_feed.feed_lock.assert_called_once()
+        mock_feed.feed_unlock.assert_called_once()
+        mock_feed.mark_failed_delivery.assert_not_called()
 
 
 class _Stdin:

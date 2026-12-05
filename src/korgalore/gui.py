@@ -18,22 +18,34 @@ import liblore
 from korgalore import AuthenticationError, __version__
 from korgalore.bozofilter import ensure_bozofilter_exists, load_bozofilter
 from korgalore.cli import (
+    get_target,
     get_xdg_config_dir,
     load_config,
     perform_pull,
     perform_yank,
+    raise_first_target_failure,
     refresh_subfolder_templates,
     validate_config_file,
 )
-from korgalore.gmail_target import GmailTarget
 
 # Optional GTK/AppIndicator3 support, resolved at import time by gtk_compat,
 # which also handles the AyatanaAppIndicator3 naming used on some systems.
 # All four namespaces are None unless HAS_GTK is True.
 from korgalore.gtk_compat import HAS_GTK, AppIndicator3, Gio, GLib, Gtk
-from korgalore.imap_target import ImapTarget
 
 logger = logging.getLogger('korgalore.gui')
+
+
+def target_can_reauthenticate(target: Any) -> bool:
+    """Return True if target supports interactive browser re-authentication.
+
+    Args:
+        target: Target service instance or None.
+
+    Returns:
+        True when the target advertises interactive re-authentication support.
+    """
+    return bool(getattr(target, 'can_reauthenticate', False))
 
 
 class KorgaloreApp:
@@ -533,6 +545,8 @@ class KorgaloreApp:
                 delivery_name=None,
                 status_callback=lambda s: self.update_status(s, 'system-run-symbolic'),
             )
+            # An auth failure is handled below, so the user gets the auth button
+            raise_first_target_failure(self.ctx.obj.get('failed_targets', {}))
 
             self.last_sync_time = time.time()
 
@@ -547,9 +561,19 @@ class KorgaloreApp:
 
         except AuthenticationError as e:
             logger.error('Authentication required for %s: %s', e.target_id, str(e))
-            self.auth_needed_target = e.target_id
-            self.update_status(f'Auth required: {e.target_id}', 'dialog-password-symbolic')
-            GLib.idle_add(self._show_auth_button)
+            target = self.ctx.obj.get('targets', {}).get(e.target_id)
+            if target is None and e.target_id:
+                try:
+                    target = get_target(self.ctx, e.target_id)
+                except Exception:
+                    target = None
+            if target_can_reauthenticate(target):
+                self.auth_needed_target = e.target_id
+                self.update_status(f'Auth required: {e.target_id}', 'dialog-password-symbolic')
+                GLib.idle_add(self._show_auth_button)
+            else:
+                self.auth_needed_target = None
+                self.update_status(f'Auth failed: {e.target_id}', 'dialog-error-symbolic')
         except liblore.OperationCancelledError:
             # Raised when the nodes are cancelled mid-sync, either by quit()
             # shutting them down or by the network dropping. Neither is an
@@ -601,21 +625,19 @@ class KorgaloreApp:
         GLib.idle_add(lambda: self.item_auth.set_sensitive(False))
 
         try:
-            # Find the target in our context
+            # Find the target in our context, or instantiate it
             targets = self.ctx.obj.get('targets', {})
             target = targets.get(target_id)
-
             if target is None:
-                logger.error('Target %s not found in context', target_id)
-                self.update_status('Error: Target not found', 'dialog-error-symbolic')
-                return
+                try:
+                    target = get_target(self.ctx, target_id)
+                except Exception as e:
+                    logger.error('Failed to get target %s: %s', target_id, e)
+                    self.update_status('Error: Target not found', 'dialog-error-symbolic')
+                    return
 
-            # Check if target supports re-authentication
-            if isinstance(target, GmailTarget):
-                # Run the Gmail re-authentication flow (this opens a browser)
-                target.reauthenticate()
-            elif isinstance(target, ImapTarget) and target.auth_type == 'oauth2':
-                # Run the IMAP OAuth2 re-authentication flow (this opens a browser)
+            # Run the Gmail/IMAP OAuth2 re-authentication flow (this opens a browser)
+            if target_can_reauthenticate(target):
                 target.reauthenticate()
             else:
                 logger.error('Target %s does not support re-authentication', target_id)

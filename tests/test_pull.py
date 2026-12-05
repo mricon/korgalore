@@ -8,26 +8,40 @@ exits with status 3 at the end when any feed failed to update. Delivery
 failures don't count.
 """
 
+import logging
 from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import click
 import pytest
 from click.testing import CliRunner
+from google.auth.exceptions import TransportError
 
-from korgalore import GitError, PublicInboxError, RemoteError, StateError
+from korgalore import AuthenticationError, ConfigurationError, GitError, PublicInboxError, RemoteError, StateError
 from korgalore.cli import (
     SKIPPED_NOOP_COMMIT,
     deliver_commit,
     get_lore_node,
     perform_pull,
     pull,
+    raise_first_target_failure,
     update_all_feeds,
 )
 from korgalore.lore_feed import LoreFeed
+from korgalore.maildir_target import MaildirTarget
 from korgalore.pi_feed import PIFeed
-from tests.digest_helpers import make_ctx
+from tests.conftest import make_pi_feed
+from tests.digest_helpers import DAILY, InboxRepo, make_ctx
+
+
+class _GoogleUnreachable(TransportError):
+    """google-auth's TransportError, built without its untyped __init__."""
+
+    def __init__(self) -> None:
+        Exception.__init__(self, 'unable to reach oauth2.googleapis.com')
 
 
 def _make_feed(feed_key: str, status: int = PIFeed.STATUS_UPDATED, error: Exception | None = None) -> MagicMock:
@@ -39,6 +53,7 @@ def _make_feed(feed_key: str, status: int = PIFeed.STATUS_UPDATED, error: Except
         feed.update_feed.side_effect = error
     else:
         feed.update_feed.return_value = status
+    feed.has_pending_commits.return_value = False
     feed.get_latest_commits_for_delivery.return_value = [(0, f'{feed_key}-commit')]
     feed.STATUS_UPDATED = PIFeed.STATUS_UPDATED
     feed.STATUS_INITIALIZED = PIFeed.STATUS_INITIALIZED
@@ -173,6 +188,243 @@ class TestPerformPull:
 
         assert ctx.obj['failed_feeds'] == []
 
+    @pytest.mark.parametrize(
+        'error',
+        [
+            RemoteError('network down'),
+            # IMAP4_SSL() raises these before ImapTarget can wrap anything
+            ConnectionRefusedError('connection refused'),
+            TimeoutError('timed out'),
+            # google-auth raises this when a token refresh cannot reach Google
+            _GoogleUnreachable(),
+        ],
+        ids=['remote-error', 'connection-refused', 'timeout', 'google-transport'],
+    )
+    def test_target_connect_error_isolated(self, pull_env: MagicMock, error: Exception) -> None:
+        """A target that cannot connect only loses its own deliveries for this pull."""
+        feed1 = _make_feed('feed1')
+        feed2 = _make_feed('feed2')
+        t1 = MagicMock()
+        t1.identifier = 'target1'
+        t2 = MagicMock()
+        t2.identifier = 'target2'
+        t2.connect.side_effect = error
+
+        obj = {
+            'config': {'deliveries': {'d1': {}, 'd2': {}}},
+            'feeds': {'feed1': feed1, 'feed2': feed2},
+            'deliveries': {
+                'd1': (feed1, t1, [], None),
+                'd2': (feed2, t2, [], None),
+            },
+            'targets': {'target1': t1, 'target2': t2},
+            'bozofilter': set(),
+            'hide_bar': True,
+        }
+        ctx = make_ctx(obj)
+        changes, _ = perform_pull(ctx, no_update=False, force=False, delivery_name=None)
+        assert changes == {'d1': 1}
+        assert 'd2' not in changes
+        feed2.mark_failed_delivery.assert_not_called()
+
+    def test_target_auth_error_recorded_after_unlock(self) -> None:
+        """An auth failure is recorded for the caller; other targets still deliver."""
+        feed1 = _make_feed('feed1')
+        feed2 = _make_feed('feed2')
+        t1 = MagicMock()
+        t1.identifier = 'target1'
+        t2 = MagicMock()
+        t2.identifier = 'target2'
+        auth_error = AuthenticationError('bad token', target_id='target2', target_type='gmail')
+        t2.connect.side_effect = auth_error
+
+        obj = {
+            'config': {'deliveries': {'d1': {}, 'd2': {}}},
+            'feeds': {'feed1': feed1, 'feed2': feed2},
+            'deliveries': {
+                'd1': (feed1, t1, [], None),
+                'd2': (feed2, t2, [], None),
+            },
+            'targets': {'target1': t1, 'target2': t2},
+            'bozofilter': set(),
+            'hide_bar': True,
+        }
+        ctx = make_ctx(obj)
+        mock_deliver = MagicMock(side_effect=lambda dname, *args, **kwargs: f'<{dname}@example.org>')
+        with (
+            patch('korgalore.cli.map_deliveries'),
+            patch('korgalore.cli.map_tracked_threads'),
+            patch('korgalore.cli.lock_all_feeds'),
+            patch('korgalore.cli.unlock_all_feeds') as mock_unlock,
+            patch('korgalore.cli.retry_all_failed_deliveries'),
+            patch('korgalore.cli.update_tracked_thread_activity'),
+            patch('korgalore.cli.close_requests_session'),
+            patch('korgalore.cli.get_tracking_manifest'),
+            patch('korgalore.cli.deliver_commit', mock_deliver),
+        ):
+            changes, msgids = perform_pull(ctx, no_update=False, force=False, delivery_name=None)
+
+        # What did get delivered is still reported, so callers can show it
+        assert changes == {'d1': 1}
+        assert msgids == {'<d1@example.org>'}
+        assert ctx.obj['failed_targets'] == {'target2': auth_error}
+        mock_unlock.assert_called_once_with(ctx)
+        feed2.mark_failed_delivery.assert_not_called()
+
+    def test_auth_error_preferred_over_config_error(self) -> None:
+        """The GUI only offers its auth button for an AuthenticationError, so that one wins."""
+        auth_error = AuthenticationError('bad token', target_id='target2', target_type='gmail')
+        failed: dict[str, Exception] = {
+            'target1': ConfigurationError('bad config'),
+            'target2': auth_error,
+            'target3': RemoteError('transient'),
+        }
+        with pytest.raises(AuthenticationError) as exc_info:
+            raise_first_target_failure(failed)
+        assert exc_info.value is auth_error
+
+    def test_transient_failures_are_not_raised(self) -> None:
+        """A target that could not connect this time does not fail the whole run."""
+        raise_first_target_failure({'target1': RemoteError('network down'), 'target2': TimeoutError()})
+
+    def test_failed_targets_reset_each_pull(self, pull_env: MagicMock) -> None:
+        """The GUI reuses one ctx, so an old target failure must not linger."""
+        ctx = make_ctx(_make_obj({'good': _make_feed('good')}))
+        ctx.obj['failed_targets'] = {'stale': AuthenticationError('old', target_id='stale')}
+
+        perform_pull(ctx, no_update=True, force=False, delivery_name=None)
+
+        assert ctx.obj['failed_targets'] == {}
+
+    def test_two_pull_pending_commits_recovered_without_feed_update(self, tmp_path: Path) -> None:
+        """Pull 2 delivers pending commits stranded when Pull 1 connect failed."""
+        feed_dir = tmp_path / 'feed'
+        repo = InboxRepo(feed_dir)
+        when = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
+        c1 = repo.add(b'From: a@example.com\nSubject: First\nMessage-ID: <1@example.com>\n\nFirst\n', when)
+        c2 = repo.add(b'From: b@example.com\nSubject: Second\nMessage-ID: <2@example.com>\n\nSecond\n', when)
+
+        feed = make_pi_feed(feed_dir, key='test-feed')
+        feed.save_delivery_info('d1', epoch=0, latest_commit=c1)
+        feed.save_feed_state(epoch=0, latest_commit=c2)
+
+        maildir = MaildirTarget('local', str(tmp_path / 'maildir'))
+
+        def make_pull_obj() -> dict[str, Any]:
+            return {
+                'config': {'deliveries': {'d1': {}}},
+                'feeds': {'test-feed': feed},
+                'deliveries': {'d1': (feed, maildir, [], None)},
+                'targets': {'local': maildir},
+                'bozofilter': set(),
+                'hide_bar': True,
+            }
+
+        with (
+            patch('korgalore.cli.map_deliveries'),
+            patch('korgalore.cli.map_tracked_threads'),
+            patch('korgalore.cli.update_tracked_thread_activity'),
+            patch('korgalore.cli.close_requests_session'),
+            patch.object(feed, 'update_feed', side_effect=[PIFeed.STATUS_UPDATED, PIFeed.STATUS_NOCHANGE], create=True),
+        ):
+            # Pull 1: feed reports updated, target connect fails before delivery
+            with patch.object(maildir, 'connect', side_effect=RemoteError('temporary failure')):
+                changes1, _ = perform_pull(make_ctx(make_pull_obj()), no_update=False, force=False, delivery_name=None)
+            assert changes1 == {}
+            assert feed.has_pending_commits('d1')
+
+            # Pull 2: feed has no new upstream commits, yet pending c2 is delivered
+            changes2, msgids2 = perform_pull(
+                make_ctx(make_pull_obj()), no_update=False, force=False, delivery_name=None
+            )
+            assert changes2 == {'d1': 1}
+            assert msgids2 == {'<2@example.com>'}
+            assert not feed.has_pending_commits('d1')
+
+    def test_digest_config_error_isolated_then_aborts_pull(self) -> None:
+        """A failing digest isolates its target so healthy digests run, then pull exits 1."""
+        feed1 = _make_feed('feed1')
+        feed2 = _make_feed('feed2')
+        t1 = MagicMock()
+        t1.identifier = 'target1'
+        t2 = MagicMock()
+        t2.identifier = 'target2'
+        obj = {
+            'config': {'deliveries': {'dig1': {}, 'dig2': {}}},
+            'feeds': {'feed1': feed1, 'feed2': feed2},
+            'deliveries': {
+                'dig1': (feed1, t1, [], None),
+                'dig2': (feed2, t2, [], None),
+            },
+            'digest_schedules': {'dig1': DAILY, 'dig2': DAILY},
+            'targets': {'target1': t1, 'target2': t2},
+            'bozofilter': set(),
+            'hide_bar': True,
+        }
+        sent_digests: list[str] = []
+
+        def fake_send_digest(dname: str, *args: Any, **kwargs: Any) -> list[dict[str, str]]:
+            if dname == 'dig1':
+                raise ConfigurationError('unknown label')
+            sent_digests.append(dname)
+            return [{'Subject': 'ok', 'Message-ID': '<d2@x>'}]
+
+        with (
+            patch('korgalore.cli.map_deliveries'),
+            patch('korgalore.cli.map_tracked_threads'),
+            patch('korgalore.cli.retry_all_failed_deliveries'),
+            patch('korgalore.cli.update_tracked_thread_activity'),
+            patch('korgalore.cli.close_requests_session'),
+            patch('korgalore.cli.get_tracking_manifest'),
+            patch('korgalore.cli.send_digest', side_effect=fake_send_digest),
+        ):
+            res = CliRunner().invoke(pull, ['--no-update'], obj=obj)
+
+        assert res.exit_code == 1
+        assert sent_digests == ['dig2']
+        feed1.feed_unlock.assert_called_once()
+        feed2.feed_unlock.assert_called_once()
+
+    def test_retry_all_failed_deliveries_without_failed_targets_skips_failed_target(self) -> None:
+        """retry_all_failed_deliveries isolates target errors even without passed failed_targets."""
+        from korgalore.cli import retry_all_failed_deliveries
+
+        feed1 = _make_feed('feed1')
+        feed1.get_failed_commits_for_delivery.return_value = [(0, 'c1'), (0, 'c2')]
+
+        feed2 = _make_feed('feed2')
+        feed2.get_failed_commits_for_delivery.return_value = [(0, 'c3')]
+
+        t1 = MagicMock()
+        t1.identifier = 'target1'
+        t2 = MagicMock()
+        t2.identifier = 'target2'
+
+        obj = {
+            'deliveries': {
+                'd1': (feed1, t1, [], None),
+                'd2': (feed2, t2, [], None),
+            },
+            'targets': {'target1': t1, 'target2': t2},
+            'bozofilter': set(),
+            'hide_bar': True,
+        }
+        ctx = make_ctx(obj)
+
+        delivered: list[str] = []
+
+        def fake_deliver_commit(dname: str, target: Any, *args: Any, **kwargs: Any) -> str:
+            if target.identifier == 'target1':
+                raise AuthenticationError('auth failed', target_id='target1')
+            delivered.append(dname)
+            return f'<{dname}@example.org>'
+
+        with patch('korgalore.cli.deliver_commit', side_effect=fake_deliver_commit):
+            retry_all_failed_deliveries(ctx)
+
+        # target1 failed on c1, so c2 was skipped; target2's c3 was successfully delivered
+        assert delivered == ['d2']
+
 
 class TestPullExitStatus:
     """The exit status of the pull command itself."""
@@ -180,6 +432,42 @@ class TestPullExitStatus:
     @staticmethod
     def _invoke(obj: dict[str, Any], *args: str) -> Any:
         return CliRunner().invoke(pull, list(args), obj=obj)
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            AuthenticationError('bad token', target_id='target2', target_type='gmail'),
+            ConfigurationError('unknown label'),
+        ],
+        ids=['auth-error', 'config-error'],
+    )
+    def test_target_failure_reports_deliveries_then_exits_1(
+        self, pull_env: MagicMock, caplog: pytest.LogCaptureFixture, error: Exception
+    ) -> None:
+        """A broken target fails the run, but the user still sees what was delivered."""
+        feed1 = _make_feed('feed1')
+        feed2 = _make_feed('feed2')
+        t1 = MagicMock()
+        t1.identifier = 'target1'
+        t2 = MagicMock()
+        t2.identifier = 'target2'
+        t2.connect.side_effect = error
+        obj = {
+            'config': {'deliveries': {'d1': {}, 'd2': {}}},
+            'feeds': {'feed1': feed1, 'feed2': feed2},
+            'deliveries': {'d1': (feed1, t1, [], None), 'd2': (feed2, t2, [], None)},
+            'targets': {'target1': t1, 'target2': t2},
+            'bozofilter': set(),
+            'hide_bar': True,
+        }
+
+        with caplog.at_level(logging.INFO, logger='korgalore'):
+            result = self._invoke(obj)
+
+        assert result.exit_code == 1, result.output
+        assert '  d1: 1' in caplog.messages
+        # Said once, where it happened; the exit must not repeat it
+        assert result.output.count(str(error)) == 1
 
     def test_feed_failure_exits_3(self, pull_env: MagicMock) -> None:
         feeds = {

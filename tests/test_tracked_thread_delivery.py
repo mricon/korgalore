@@ -8,9 +8,14 @@ can unpack them without a ValueError.
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
-from korgalore.cli import map_tracked_threads
+import pytest
+from click.testing import CliRunner
+
+from korgalore import AuthenticationError, ConfigurationError
+from korgalore.cli import map_tracked_threads, track_add
+from korgalore.gmail_target import GmailTarget
 from korgalore.tracking import TrackedThread, TrackStatus
 from tests.digest_helpers import make_ctx
 
@@ -87,3 +92,111 @@ class TestTrackedThreadDeliveryTuple:
 
         _, _, labels, _ = deliveries[tracked.track_id]
         assert labels == ['patch-review', 'urgent']
+
+
+class TestTrackAddPreFlightAndFailureHandling:
+    """Tests for pre-flight validation and mid-loop failure handling in track_add."""
+
+    @staticmethod
+    def make_ctx_obj(tmp_path: Path) -> dict[str, Any]:
+        return {
+            'config': {'targets': {'personal': {'type': 'gmail'}}},
+            'targets': {},
+            'feeds': {},
+            'deliveries': {},
+            'bozofilter': set(),
+            'data_dir': tmp_path / 'data',
+            'hide_bar': True,
+        }
+
+    @pytest.mark.parametrize(
+        ('connect_err', 'translate_err'),
+        [
+            (AuthenticationError('bad token', target_id='personal', target_type='gmail'), None),
+            (None, ConfigurationError('Label missing not found')),
+            # Not one of our own errors: google-auth and imaplib raise these as they are
+            (ConnectionRefusedError('network down'), None),
+        ],
+        ids=['connect-auth-error', 'unknown-label-error', 'connect-os-error'],
+    )
+    def test_preflight_failure_avoids_lei_and_manifest_pollution(
+        self,
+        tmp_path: Path,
+        connect_err: Exception | None,
+        translate_err: Exception | None,
+    ) -> None:
+        """Target connection or label failure aborts before lei search or manifest creation."""
+        target = MagicMock(spec=GmailTarget)
+        target.DEFAULT_LABELS = ['INBOX']
+        if connect_err is not None:
+            target.connect.side_effect = connect_err
+        if translate_err is not None:
+            target.translate_labels.side_effect = translate_err
+
+        manifest = MagicMock()
+        manifest.get_thread_by_msgid.return_value = None
+
+        obj = self.make_ctx_obj(tmp_path)
+        obj['targets'] = {'personal': target}
+
+        with (
+            patch('korgalore.cli.get_tracking_manifest', return_value=manifest),
+            patch('korgalore.cli.create_lei_thread_search') as mock_create,
+            patch('korgalore.cli.close_requests_session') as mock_close,
+        ):
+            res = CliRunner().invoke(
+                track_add,
+                ['--target', 'personal', '--labels', 'NonExistent', 'test@example.com'],
+                obj=obj,
+            )
+
+        assert res.exit_code == 1
+        # A clean abort, not a traceback
+        assert isinstance(res.exception, SystemExit)
+        mock_create.assert_not_called()
+        manifest.add_thread.assert_not_called()
+        mock_close.assert_called_once_with()
+        assert obj['targets'] == {}
+
+    def test_mid_loop_auth_error_records_remaining_commits_as_failed(self, tmp_path: Path) -> None:
+        """Auth failure mid-delivery marks unattempted commits failed and initializes feed state."""
+        target = MagicMock(spec=GmailTarget)
+        target.DEFAULT_LABELS = ['INBOX']
+        manifest = MagicMock()
+        manifest.get_thread_by_msgid.return_value = None
+        manifest.add_thread.return_value = _make_tracked_thread(tmp_path)
+
+        lei_feed = MagicMock()
+        lei_feed.get_all_commits_in_epoch.return_value = ['c1', 'c2', 'c3']
+
+        node = MagicMock()
+        node.get_message_by_msgid.return_value = b'Subject: Test thread\n\nBody\n'
+
+        obj = self.make_ctx_obj(tmp_path)
+        obj['targets'] = {'personal': target}
+
+        with (
+            patch('korgalore.cli.get_tracking_manifest', return_value=manifest),
+            patch('korgalore.cli.create_lei_thread_search', return_value=(0, b'')),
+            patch('korgalore.cli.update_lei_search', return_value=(0, b'')),
+            patch('korgalore.cli.get_lore_node', return_value=node),
+            patch('korgalore.cli.write_archive_description'),
+            patch('korgalore.cli.LeiFeed', return_value=lei_feed),
+            patch('korgalore.cli.close_requests_session') as mock_close,
+            patch(
+                'korgalore.cli.deliver_commit',
+                side_effect=['<m1@example.com>', AuthenticationError('expired', target_id='personal')],
+            ),
+        ):
+            res = CliRunner().invoke(track_add, ['--target', 'personal', 'test@example.com'], obj=obj)
+
+        assert res.exit_code == 1
+        assert lei_feed.mark_failed_delivery.call_args_list == [
+            call('track-abc123', 0, 'c2'),
+            call('track-abc123', 0, 'c3'),
+        ]
+        lei_feed.save_delivery_info.assert_called_once_with('track-abc123', 0, latest_commit='c3')
+        lei_feed.init_feed.assert_called_once_with()
+        manifest.update_activity.assert_called_once_with('track-abc123', 1)
+        mock_close.assert_called_once_with()
+        assert obj['targets'] == {}

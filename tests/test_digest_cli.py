@@ -67,6 +67,61 @@ class TestRunDueDigests:
         with patch('korgalore.cli.send_digest', side_effect=error), pytest.raises(AuthenticationError):
             run_due_digests(make_ctx(obj), ['gmail'])
 
+    @pytest.mark.parametrize(
+        'error',
+        [
+            ConfigurationError('missing label'),
+            AuthenticationError('expired', target_id='t1'),
+        ],
+        ids=['config-error', 'auth-error'],
+    )
+    def test_errors_raised_after_other_digests_run(self, error: Exception) -> None:
+        """Standalone callers isolate target errors across digests and raise at the end."""
+        t1 = _target('t1')
+        t2 = _target('t2')
+        obj = self._obj({'bad': t1, 'bad2': t1, 'good': t2})
+        good_digest = {'Subject': 'ok digest', 'Message-ID': '<ok@x>'}
+
+        def fake_send(dname: str, *args: Any, **kwargs: Any) -> Any:
+            if dname == 'bad':
+                raise error
+            return [good_digest]
+
+        with (
+            patch('korgalore.cli.send_digest', side_effect=fake_send) as mock_send,
+            pytest.raises(type(error)) as exc_info,
+        ):
+            run_due_digests(make_ctx(obj), ['bad', 'bad2', 'good'])
+
+        assert exc_info.value is error
+        assert [call.args[0] for call in mock_send.call_args_list] == ['bad', 'good']
+        t1.disconnect.assert_called_once()
+        t2.disconnect.assert_called_once()
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            AuthenticationError('expired', target_id='t1'),
+            ConfigurationError('bad label'),
+        ],
+        ids=['auth-error', 'config-error'],
+    )
+    def test_errors_isolated_when_failed_targets_passed(self, error: Exception) -> None:
+        """With failed_targets, failing digests record target error and other targets still send."""
+        obj = self._obj({'bad': _target('t1'), 'good': _target('t2')})
+        failed_targets: dict[str, Exception] = {}
+
+        def fake_send(dname: str, *args: Any, **kwargs: Any) -> Any:
+            if dname == 'bad':
+                raise error
+            return [{'Subject': 'ok digest', 'Message-ID': '<ok@x>'}]
+
+        with patch('korgalore.cli.send_digest', side_effect=fake_send):
+            sent = run_due_digests(make_ctx(obj), ['bad', 'good'], force=True, failed_targets=failed_targets)
+
+        assert failed_targets == {'t1': error}
+        assert sent == {'good': ['<ok@x>']}
+
 
 LOCAL = {'type': 'openai', 'url': 'http://localhost:11434/v1', 'model': 'qwen3:32b'}
 REMOTE = {'type': 'openai', 'url': 'https://llm.example.org/v1', 'model': 'big'}
@@ -173,6 +228,7 @@ def _pull_obj() -> dict[str, Any]:
     feed.STATUS_UPDATED = PIFeed.STATUS_UPDATED
     feed.STATUS_INITIALIZED = PIFeed.STATUS_INITIALIZED
     feed.STATUS_NOCHANGE = PIFeed.STATUS_NOCHANGE
+    feed.has_pending_commits.return_value = False
     feed.get_latest_commits_for_delivery.return_value = [(0, 'abc')]
     target = _target('local')
     return {
@@ -303,6 +359,12 @@ class TestDigestCommand:
         env['due'].side_effect = AuthenticationError('expired', target_id='local')
         result = invoke_digest(cli_obj())
         assert result.exit_code != 0
+        env['unlock'].assert_called_once()
+
+    def test_config_error_exits_1(self, env: dict[str, MagicMock]) -> None:
+        env['due'].side_effect = ConfigurationError('missing label')
+        result = invoke_digest(cli_obj())
+        assert result.exit_code == 1
         env['unlock'].assert_called_once()
 
     def test_no_digests_configured(self, env: dict[str, MagicMock]) -> None:

@@ -125,6 +125,11 @@ class ImapTarget:
             return self._oauth2_authenticator.needs_auth
         return False
 
+    @property
+    def can_reauthenticate(self) -> bool:
+        """Return True if target uses interactive OAuth2 authentication."""
+        return self.auth_type == 'oauth2'
+
     def reauthenticate(self) -> None:
         """Perform OAuth2 re-authentication flow.
 

@@ -17,8 +17,9 @@ from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from functools import wraps
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, ParamSpec, TextIO, TypeVar
 
 import click
 import click_log  # type: ignore[import-untyped]
@@ -341,15 +342,6 @@ def get_target(ctx: click.Context, identifier: str) -> Any:
         raise click.Abort()
 
     ctx.obj['targets'][identifier] = service
-
-    # Check if Gmail target needs authentication (in non-interactive/GUI mode)
-    # Note: IMAP OAuth2 targets handle this during connect() instead, which
-    # allows the 'auth' command to work properly.
-    if isinstance(service, GmailTarget) and service.needs_auth:
-        raise AuthenticationError(
-            f"Gmail target '{identifier}' requires authentication.", target_id=identifier, target_type='gmail'
-        )
-
     return service
 
 
@@ -757,6 +749,8 @@ def deliver_commit(
         )
         feed.mark_successful_delivery(delivery_name, epoch, commit, message=raw_message, was_failing=was_failing)
         return msgid
+    except (AuthenticationError, ConfigurationError):
+        raise
     except Exception as e:
         logger.debug('Failed to deliver commit %s from epoch %d: %s', commit, epoch, str(e))
         feed.mark_failed_delivery(delivery_name, epoch, commit)
@@ -1236,21 +1230,59 @@ def start_digest_worker(ctx: click.Context) -> None:
     spawn_digest_worker(ctx.obj['data_dir'], ctx.obj.get('cfgpath'))
 
 
+@contextmanager
+def record_target_failure(
+    failed_targets: dict[str, Exception],
+    target_id: str,
+    action: str,
+    *,
+    catch: tuple[type[Exception], ...] = (AuthenticationError, ConfigurationError),
+) -> Generator[None, None, None]:
+    """Catch fatal target errors, log them, and record them in ``failed_targets``."""
+    try:
+        yield
+    except catch as e:
+        logger.error("Failed %s for target '%s': %s", action, target_id, e)
+        failed_targets[target_id] = e
+
+
+def raise_first_target_failure(failed_targets: Mapping[str, Exception]) -> None:
+    """Raise the first AuthenticationError or ConfigurationError recorded in ``failed_targets``."""
+    for exc_type in (AuthenticationError, ConfigurationError):
+        err = next((e for e in failed_targets.values() if isinstance(e, exc_type)), None)
+        if err is not None:
+            raise err
+
+
 def run_due_digests(
     ctx: click.Context,
     delivery_names: list[str],
     force: bool = False,
     status_callback: Callable[[str], None] | None = None,
+    failed_targets: dict[str, Exception] | None = None,
 ) -> dict[str, list[str]]:
     """Send the digests that are due, logging failures and moving on.
 
     Feeds must already be locked and updated. Digests that need the digest
     worker are only collected here, and the worker is started for them.
 
+    Args:
+        ctx: Click context containing schedules, deliveries, and config.
+        delivery_names: Digest delivery names to inspect and run if due.
+        force: Send due/unscheduled digests regardless of cadence when True.
+        status_callback: Optional progress callback invoked per digest.
+        failed_targets: Optional mapping of target identifiers to errors,
+                        used both to skip digests targeting already-failed
+                        destinations and to record new authentication or
+                        configuration errors in pull mode.
+
     Returns:
         A mapping of delivery name to the Message-IDs of the digest parts
         sent. Digests that sent nothing are left out.
     """
+    own_failed_targets = failed_targets is None
+    if failed_targets is None:
+        failed_targets = {}
     schedules: dict[str, DigestSchedule] = ctx.obj.get('digest_schedules', {})
     bozo_set = ctx.obj.get('bozofilter', set())
     sent: dict[str, list[str]] = {}
@@ -1258,6 +1290,10 @@ def run_due_digests(
     waiting = False
     for dname in delivery_names:
         feed, target, labels, subfolder = ctx.obj['deliveries'][dname]
+        target_id = target.identifier
+        if target_id in failed_targets:
+            logger.warning("Skipping digest '%s' due to earlier target '%s' failure.", dname, target_id)
+            continue
         if status_callback:
             status_callback(f'Checking digest {format_key_for_display(dname)}...')
         schedule = schedules[dname]
@@ -1268,17 +1304,18 @@ def run_due_digests(
                 logger.error('Could not collect digest %s, will retry on the next run: %s', dname, e)
                 logger.debug('Traceback:', exc_info=True)
             continue
+        parts: list[EmailMessage] = []
         try:
-            parts = send_digest(dname, feed, target, labels, subfolder, schedule, bozo_set, force=force)
-        except AuthenticationError:
-            # The GUI shows an auth button for this, so let it through
-            raise
+            with record_target_failure(failed_targets, target_id, f"running digest '{dname}'"):
+                parts = send_digest(dname, feed, target, labels, subfolder, schedule, bozo_set, force=force)
         except Exception as e:
             logger.error('Could not send digest %s, will retry on the next run: %s', dname, e)
             logger.debug('Traceback:', exc_info=True)
             continue
         finally:
             used_targets[target.identifier] = target
+        if target_id in failed_targets:
+            continue
         for part in parts:
             logger.info('Sent digest %s: %s', dname, part['Subject'])
         if parts:
@@ -1289,6 +1326,8 @@ def run_due_digests(
             target.disconnect()
     if waiting:
         start_digest_worker(ctx)
+    if own_failed_targets:
+        raise_first_target_failure(failed_targets)
     return sent
 
 
@@ -1718,6 +1757,34 @@ def lock_all_feeds(ctx: click.Context) -> None:
         raise
 
 
+P = ParamSpec('P')
+R = TypeVar('R')
+
+
+def abort_on_target_error(func: Callable[P, R]) -> Callable[P, R]:
+    """Decorator converting target auth or configuration errors into ``click.Abort``.
+
+    Logs ``ConfigurationError`` and ``AuthenticationError`` once at command
+    level and exits cleanly with status 1 instead of printing a traceback.
+
+    Args:
+        func: Click command callback to wrap.
+
+    Returns:
+        Wrapped callback preserving the original function signature.
+    """
+
+    @wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return func(*args, **kwargs)
+        except (ConfigurationError, AuthenticationError) as e:
+            logger.critical('Error: %s', e)
+            raise click.Abort() from e
+
+    return wrapper
+
+
 @contextmanager
 def abort_if_feed_locked() -> Generator[None, None, None]:
     """Turn a busy feed into a short error message instead of a traceback."""
@@ -1733,6 +1800,26 @@ def unlock_all_feeds(ctx: click.Context) -> None:
     feeds: dict[str, LeiFeed | LoreFeed] = ctx.obj.get('feeds', {})
     for feed in feeds.values():
         feed.feed_unlock()
+
+
+def disconnect_all_targets(ctx: click.Context) -> None:
+    """Disconnect all cached target services in the context.
+
+    Iterates over a snapshot of instantiated targets and invokes any
+    ``disconnect()`` hook, logging failures at debug level so cleanup continues
+    across all remaining targets.
+
+    Args:
+        ctx: Click context holding cached target instances under ``targets``.
+    """
+    targets = ctx.obj.get('targets', {})
+    for target in list(targets.values()):
+        disconnect = getattr(target, 'disconnect', None)
+        if callable(disconnect):
+            try:
+                disconnect()
+            except Exception as e:
+                logger.debug('Failed to disconnect target %s: %s', target.identifier, e)
 
 
 def digest_history_needs(ctx: click.Context) -> dict[str, datetime]:
@@ -1808,8 +1895,19 @@ def update_all_feeds(
     return updated_feeds, initialized_feeds
 
 
-def retry_all_failed_deliveries(ctx: click.Context) -> None:
-    """Retry all previously failed deliveries across all feeds."""
+def retry_all_failed_deliveries(
+    ctx: click.Context,
+    failed_targets: dict[str, Exception] | None = None,
+) -> None:
+    """Retry all previously failed deliveries across all feeds.
+
+    Args:
+        ctx: Click context containing mapped feeds and deliveries.
+        failed_targets: Optional per-target fatal error map updated when a
+                        target fails authentication or configuration.
+    """
+    if failed_targets is None:
+        failed_targets = {}
     bozo_set = ctx.obj.get('bozofilter', set())
 
     # 'deliveries' is a mapping: delivery_name -> tuple[feed, target, labels, subfolder]
@@ -1835,17 +1933,21 @@ def retry_all_failed_deliveries(ctx: click.Context) -> None:
         retry_list, label='Reattempting delivery', show_pos=True, file=progress_file(ctx.obj['hide_bar'])
     ) as bar:
         for delivery_name, target, feed, epoch, commit, labels, subfolder in bar:
-            deliver_commit(
-                delivery_name,
-                target,
-                feed,
-                epoch,
-                commit,
-                labels,
-                was_failing=True,
-                bozofilter=bozo_set,
-                subfolder=subfolder,
-            )
+            target_id = target.identifier
+            if target_id in failed_targets:
+                continue
+            with record_target_failure(failed_targets, target_id, 'retrying delivery'):
+                deliver_commit(
+                    delivery_name,
+                    target,
+                    feed,
+                    epoch,
+                    commit,
+                    labels,
+                    was_failing=True,
+                    bozofilter=bozo_set,
+                    subfolder=subfolder,
+                )
 
 
 @click.group()
@@ -2088,42 +2190,29 @@ def labels(ctx: click.Context, target: str, ids: bool = False) -> None:
         raise click.Abort() from e
 
 
-def perform_pull(
+def run_locked_pull(
     ctx: click.Context,
     no_update: bool,
     force: bool,
-    delivery_name: str | None,
     status_callback: Callable[[str], None] | None = None,
-) -> tuple[dict[str, int], set[str]]:
-    """Execute the pull logic and return changes.
+) -> tuple[dict[str, int], set[str], dict[str, Exception]]:
+    """Run feed updates, pending/new deliveries, and digests under feed locks.
+
+    Args:
+        ctx: Click context with mapped feeds, deliveries, and targets.
+        no_update: Skip updating feeds when True.
+        force: Run all non-digest deliveries even when feeds did not advance.
+        status_callback: Optional progress callback invoked by GUI syncs.
 
     Returns:
-        A tuple of (per-delivery counts dict, set of unique message-ids delivered).
-        Feeds that failed to update are left in ctx.obj['failed_feeds'].
+        Tuple of (per-delivery counts dict, delivered Message-IDs set, mapping of
+        target identifiers to the error that stopped their deliveries).
     """
-    # Reset on every pull: the GUI calls us repeatedly with the same ctx
-    ctx.obj['failed_feeds'] = []
-    cfg = ctx.obj.get('config', {})
     bozo_set = ctx.obj.get('bozofilter', set())
+    failed_targets: dict[str, Exception] = {}
 
-    # Load deliveries to process
-    deliveries = cfg.get('deliveries', {})
-    if delivery_name:
-        if delivery_name not in deliveries:
-            logger.critical('Delivery "%s" not found in configuration.', delivery_name)
-            raise click.Abort()
-        deliveries = {delivery_name: deliveries[delivery_name]}
-
-    # Collect unique feeds from all deliveries
-    map_deliveries(ctx, deliveries)
-
-    # Map tracked threads as ephemeral deliveries (unless specific delivery requested)
-    if not delivery_name:
-        map_tracked_threads(ctx)
-
-    lock_all_feeds(ctx)
     # Retry all previously failed deliveries, if any
-    retry_all_failed_deliveries(ctx)
+    retry_all_failed_deliveries(ctx, failed_targets=failed_targets)
     if no_update:
         logger.debug('No-update flag set, skipping feed updates')
         updated_feeds: list[str] = []
@@ -2148,27 +2237,28 @@ def perform_pull(
                     logger.info('Initializing delivery state: %s', dname)
                     feed.save_delivery_info(dname)
 
-    run_deliveries: list[str] = []
-    if not force:
-        logger.debug('Updated feeds: %s', ', '.join(updated_feeds))
-        for feed_key in updated_feeds:
-            run_deliveries.extend(feed_to_deliveries.get(feed_key, []))
-    else:
-        # If force is specified, treat all feeds as updated
-        logger.debug('Force flag set, treating all feeds as updated')
-        run_deliveries = list(ctx.obj['deliveries'].keys())
-
     # Digests are sent on their own schedule, not message by message. They
     # are checked on every pull, because a digest can be due even when its
     # feed has nothing new.
     digest_names = list(ctx.obj.get('digest_schedules', {}))
-    run_deliveries = [dname for dname in run_deliveries if dname not in digest_names]
+    run_deliveries: list[str] = []
+    if not force:
+        logger.debug('Updated feeds: %s', ', '.join(updated_feeds))
+        updated_set = set(updated_feeds)
+        for dname, (feed, _, _, _) in ctx.obj['deliveries'].items():
+            if dname in digest_names:
+                continue
+            if feed.feed_key in updated_set or feed.has_pending_commits(dname):
+                run_deliveries.append(dname)
+    else:
+        # If force is specified, treat all feeds as updated
+        logger.debug('Force flag set, treating all feeds as updated')
+        run_deliveries = [dname for dname in ctx.obj['deliveries'] if dname not in digest_names]
 
     logger.debug('Deliveries to run: %s', ', '.join(run_deliveries))
 
     if not run_deliveries and not digest_names:
-        unlock_all_feeds(ctx)
-        return {}, set()
+        return {}, set(), failed_targets
 
     # Build a worklist of updates per target
     by_target: dict[str, list[str]] = {}
@@ -2183,6 +2273,11 @@ def perform_pull(
 
     # Process deliveries now
     for target_name, delivery_names in by_target.items():
+        if target_name in failed_targets:
+            logger.warning("Skipping target '%s' due to earlier failure.", target_name)
+            continue
+
+        target_service = ctx.obj['targets'].get(target_name)
         logger.debug('Processing deliveries for target: %s', target_name)
         run_list: list[tuple[str, Any, LeiFeed | LoreFeed, int, str, list[str], str | None]] = []
         for dname in delivery_names:
@@ -2196,6 +2291,21 @@ def perform_pull(
         if not run_list:
             logger.debug('No deliveries with new commits for target: %s', target_name)
             continue
+
+        if target_service is not None:
+            with record_target_failure(
+                failed_targets,
+                target_name,
+                'connecting',
+                # Any connect failure, a dropped network included, only
+                # costs this target its run. deliver_commit() treats a
+                # failure the same way, one message at a time.
+                catch=(Exception,),
+            ):
+                target_service.connect()
+            if target_name in failed_targets:
+                continue
+
         logger.debug('Delivering %d messages to target: %s', len(run_list), target_name)
 
         with click.progressbar(
@@ -2215,17 +2325,22 @@ def perform_pull(
                 if consecutive_failures >= 5:
                     logger.error('Aborting deliveries to target "%s" due to repeated failures.', target_name)
                     break
-                msgid = deliver_commit(
-                    dname,
-                    target,
-                    feed,
-                    epoch,
-                    commit,
-                    labels,
-                    was_failing=False,
-                    bozofilter=bozo_set,
-                    subfolder=subfolder,
-                )
+                msgid: str | None = None
+                with record_target_failure(failed_targets, target_name, 'delivering'):
+                    msgid = deliver_commit(
+                        dname,
+                        target,
+                        feed,
+                        epoch,
+                        commit,
+                        labels,
+                        was_failing=False,
+                        bozofilter=bozo_set,
+                        subfolder=subfolder,
+                    )
+                if target_name in failed_targets:
+                    break
+
                 if msgid is None:
                     consecutive_failures += 1
                     continue
@@ -2240,31 +2355,68 @@ def perform_pull(
                 if msgid:
                     unique_msgids.add(msgid)
 
-        # Disconnect target if it supports it (e.g., IMAP)
-        target_service = ctx.obj['targets'].get(target_name)
-        if target_service is not None and hasattr(target_service, 'disconnect'):
-            target_service.disconnect()
-
     if digest_names:
-        try:
-            sent = run_due_digests(ctx, digest_names, status_callback=status_callback)
-        except AuthenticationError:
-            unlock_all_feeds(ctx)
-            raise
+        sent = run_due_digests(ctx, digest_names, status_callback=status_callback, failed_targets=failed_targets)
         for dname, digest_msgids in sent.items():
             changes[dname] = len(digest_msgids)
             unique_msgids.update(digest_msgids)
 
-    unlock_all_feeds(ctx)
+    return changes, unique_msgids, failed_targets
 
-    # Update tracking manifest activity for any tracked threads that had deliveries
-    update_tracked_thread_activity(ctx, changes)
 
-    # Close HTTP session and clear cached targets to avoid stale session references
-    close_requests_session()
-    ctx.obj['targets'] = {}
+def perform_pull(
+    ctx: click.Context,
+    no_update: bool,
+    force: bool,
+    delivery_name: str | None,
+    status_callback: Callable[[str], None] | None = None,
+) -> tuple[dict[str, int], set[str]]:
+    """Execute the pull logic and return changes.
 
-    return changes, unique_msgids
+    Returns:
+        A tuple of (per-delivery counts dict, set of unique message-ids delivered).
+        Feeds that failed to update are left in ctx.obj['failed_feeds'],
+        and targets that failed in ctx.obj['failed_targets'], mapped to
+        their error. They are left there rather than raised, so that callers
+        can still report what was delivered to the other targets.
+    """
+    # Reset on every pull: the GUI calls us repeatedly with the same ctx
+    ctx.obj['failed_feeds'] = []
+    ctx.obj['failed_targets'] = {}
+    cfg = ctx.obj.get('config', {})
+
+    # Load deliveries to process
+    deliveries = cfg.get('deliveries', {})
+    if delivery_name:
+        if delivery_name not in deliveries:
+            logger.critical('Delivery "%s" not found in configuration.', delivery_name)
+            raise click.Abort()
+        deliveries = {delivery_name: deliveries[delivery_name]}
+
+    # Collect unique feeds from all deliveries
+    map_deliveries(ctx, deliveries)
+
+    # Map tracked threads as ephemeral deliveries (unless specific delivery requested)
+    if not delivery_name:
+        map_tracked_threads(ctx)
+
+    lock_all_feeds(ctx)
+    try:
+        changes, unique_msgids, failed_targets = run_locked_pull(
+            ctx,
+            no_update=no_update,
+            force=force,
+            status_callback=status_callback,
+        )
+        # Update tracking manifest activity for any tracked threads that had deliveries
+        update_tracked_thread_activity(ctx, changes)
+        ctx.obj['failed_targets'] = failed_targets
+        return changes, unique_msgids
+    finally:
+        disconnect_all_targets(ctx)
+        unlock_all_feeds(ctx)
+        close_requests_session()
+        ctx.obj['targets'] = {}
 
 
 @main.command()
@@ -2278,6 +2430,7 @@ def perform_pull(
     help='exit with status 3 if any feed failed to update (all feeds and deliveries still run)',
 )
 @click.argument('delivery_name', type=str, required=False)
+@abort_on_target_error
 def pull(
     ctx: click.Context,
     max_mail: int,
@@ -2311,6 +2464,12 @@ def pull(
     else:
         logger.info('Pull complete with no updates.')
 
+    try:
+        raise_first_target_failure(ctx.obj.get('failed_targets', {}))
+    except (AuthenticationError, ConfigurationError) as e:
+        # Logged when it happened, so only the exit status is left to set
+        raise click.Abort() from e
+
     failed_feeds: list[str] = ctx.obj.get('failed_feeds', [])
     if fail_on_feed_error and failed_feeds:
         logger.error('Feeds that failed to update:')
@@ -2335,6 +2494,7 @@ def pull(
     help='show what the next digests would send to their summarizer, without calling it or sending anything',
 )
 @click.argument('delivery_names', type=str, nargs=-1)
+@abort_on_target_error
 def digest_cmd(
     ctx: click.Context,
     force: bool,
@@ -2377,6 +2537,7 @@ def digest_cmd(
         try:
             run_digest_worker(ctx, list(digests))
         finally:
+            disconnect_all_targets(ctx)
             ctx.obj['targets'] = {}
         return
 
@@ -2394,6 +2555,7 @@ def digest_cmd(
             if not sent:
                 logger.info('No digests were due.')
     finally:
+        disconnect_all_targets(ctx)
         unlock_all_feeds(ctx)
         close_requests_session()
         ctx.obj['targets'] = {}
@@ -2479,6 +2641,7 @@ def perform_yank(
 @click.option('--labels', '-l', multiple=True, help='Labels to apply (repeatable or comma-separated)')
 @click.option('--thread', '-T', is_flag=True, help='Fetch and upload the entire thread')
 @click.argument('msgid_or_url', type=str, nargs=1)
+@abort_on_target_error
 def yank(ctx: click.Context, target: str | None, labels: tuple[str, ...], thread: bool, msgid_or_url: str) -> None:
     """Yank a single message or entire thread to a target."""
     # Get the target service
@@ -2649,6 +2812,7 @@ def track(ctx: click.Context) -> None:
 @click.option('--target', '-t', default=None, help='Target for deliveries (default: first configured)')
 @click.option('--labels', '-l', multiple=True, help='Labels to apply (repeatable or comma-separated)')
 @click.pass_context
+@abort_on_target_error
 def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels: tuple[str, ...]) -> None:
     """Start tracking a thread by message ID or lore URL."""
     config = ctx.obj.get('config', {})
@@ -2676,99 +2840,131 @@ def track_add(ctx: click.Context, msgid_or_url: str, target: str | None, labels:
         logger.info('Aborted.')
         return
 
-    # Create lei search directory
-    data_dir = ctx.obj.get('data_dir', get_xdg_data_dir())
-    import secrets
-
-    track_id = f'track-{secrets.token_hex(6)}'
-    lei_path = data_dir / 'lei' / track_id
-
-    logger.info('Creating lei search for thread: %s', msgid)
-
-    # Create the lei search
+    # Resolve target and validate connectivity/labels before creating lei search or manifest state
     try:
-        retcode, output = create_lei_thread_search(msgid, lei_path)
-    except PublicInboxError as e:
-        logger.critical('Failed to create lei search: %s', str(e))
-        raise click.Abort() from e
+        target_service = get_target(ctx, target)
 
-    if retcode != 0:
-        logger.critical('Lei query failed: %s', output.decode())
-        raise click.Abort()
+        if labels:
+            labels_list = parse_labels(labels)
+        else:
+            labels_list = target_service.DEFAULT_LABELS
 
-    # Populate the git repository with lei up
-    logger.info('Populating lei search repository...')
-    try:
-        retcode, output = update_lei_search(lei_path)
-    except PublicInboxError as e:
-        logger.critical('Failed to update lei search: %s', str(e))
-        raise click.Abort() from e
+        try:
+            target_service.connect()
+            if labels_list and hasattr(target_service, 'translate_labels'):
+                target_service.translate_labels(labels_list)
+        except (AuthenticationError, ConfigurationError):
+            raise
+        except Exception as e:
+            # Targets pass on network errors from their libraries as they are
+            logger.critical('Failed to connect to target "%s": %s', target, e)
+            raise click.Abort() from e
 
-    if retcode != 0:
-        logger.critical('Lei update failed: %s', output.decode())
-        raise click.Abort()
+        # Create lei search directory
+        data_dir = ctx.obj.get('data_dir', get_xdg_data_dir())
+        import secrets
 
-    # Get the subject from the first message
-    subject = '(unknown subject)'
-    try:
-        node = get_lore_node(ctx)
-        raw_message = node.get_message_by_msgid(msgid)
-        msg = parse_message(raw_message)
-        subject = msg_get_subject(msg) or '(no subject)'
-    except liblore.RemoteError:
-        logger.warning('Could not fetch message to get subject')
+        track_id = f'track-{secrets.token_hex(6)}'
+        lei_path = data_dir / 'lei' / track_id
 
-    # Thread archives are named after a random track id, so the subject is
-    # the only thing that identifies them in a public-inbox listing.
-    write_archive_description(lei_path, subject)
+        logger.info('Creating lei search for thread: %s', msgid)
 
-    # Get target instance for delivery and default labels
-    target_service = get_target(ctx, target)
+        # Create the lei search
+        try:
+            retcode, output = create_lei_thread_search(msgid, lei_path)
+        except PublicInboxError as e:
+            logger.critical('Failed to create lei search: %s', str(e))
+            raise click.Abort() from e
 
-    # Add to manifest with target-specific default labels if none specified
-    if labels:
-        labels_list = parse_labels(labels)
-    else:
-        labels_list = target_service.DEFAULT_LABELS
+        if retcode != 0:
+            logger.critical('Lei query failed: %s', output.decode())
+            raise click.Abort()
 
-    thread = manifest.add_thread(
-        track_id=track_id, msgid=msgid, subject=subject, target=target, labels=labels_list, lei_path=lei_path
-    )
+        # Populate the git repository with lei up
+        logger.info('Populating lei search repository...')
+        try:
+            retcode, output = update_lei_search(lei_path)
+        except PublicInboxError as e:
+            logger.critical('Failed to update lei search: %s', str(e))
+            raise click.Abort() from e
 
-    logger.info('Now tracking thread %s: %s', thread.track_id, subject)
-    logger.info('Target: %s, Labels: %s', target, ', '.join(labels_list))
+        if retcode != 0:
+            logger.critical('Lei update failed: %s', output.decode())
+            raise click.Abort()
 
-    # Deliver initial messages to target
-    lei_url = f'lei:{lei_path}'
-    try:
-        lei_feed = LeiFeed(thread.track_id, lei_url)
-    except ConfigurationError as e:
-        logger.warning('Could not initialize lei feed for delivery: %s', str(e))
-        return
+        # Get the subject from the first message
+        subject = '(unknown subject)'
+        try:
+            node = get_lore_node(ctx)
+            raw_message = node.get_message_by_msgid(msgid)
+            msg = parse_message(raw_message)
+            subject = msg_get_subject(msg) or '(no subject)'
+        except liblore.RemoteError:
+            logger.warning('Could not fetch message to get subject')
 
-    # Get all commits in epoch 0 (lei thread searches won't exceed a single epoch)
-    commits = lei_feed.get_all_commits_in_epoch(0)
+        # Thread archives are named after a random track id, so the subject is
+        # the only thing that identifies them in a public-inbox listing.
+        write_archive_description(lei_path, subject)
 
-    if not commits:
-        logger.info('No messages found in thread yet.')
-        return
-
-    logger.info('Delivering %d messages to target...', len(commits))
-
-    bozo_set = ctx.obj.get('bozofilter', set())
-    delivered = 0
-    for commit in commits:
-        result = deliver_commit(
-            thread.track_id, target_service, lei_feed, 0, commit, labels_list, was_failing=False, bozofilter=bozo_set
+        thread = manifest.add_thread(
+            track_id=track_id, msgid=msgid, subject=subject, target=target, labels=labels_list, lei_path=lei_path
         )
-        if result and result not in (SKIPPED_BOZOFILTER, SKIPPED_NOOP_COMMIT):
-            delivered += 1
 
-    # Initialize feed state so subsequent pulls don't re-initialize
-    lei_feed.init_feed()
+        logger.info('Now tracking thread %s: %s', thread.track_id, subject)
+        logger.info('Target: %s, Labels: %s', target, ', '.join(labels_list))
 
-    manifest.update_activity(thread.track_id, delivered)
-    logger.info('Delivered %d messages.', delivered)
+        # Deliver initial messages to target
+        lei_url = f'lei:{lei_path}'
+        try:
+            lei_feed = LeiFeed(thread.track_id, lei_url)
+        except ConfigurationError as e:
+            logger.warning('Could not initialize lei feed for delivery: %s', str(e))
+            return
+
+        # Get all commits in epoch 0 (lei thread searches won't exceed a single epoch)
+        commits = lei_feed.get_all_commits_in_epoch(0)
+
+        if not commits:
+            logger.info('No messages found in thread yet.')
+            return
+
+        logger.info('Delivering %d messages to target...', len(commits))
+
+        bozo_set = ctx.obj.get('bozofilter', set())
+        delivered = 0
+        for idx, commit in enumerate(commits):
+            try:
+                result = deliver_commit(
+                    thread.track_id,
+                    target_service,
+                    lei_feed,
+                    0,
+                    commit,
+                    labels_list,
+                    was_failing=False,
+                    bozofilter=bozo_set,
+                )
+            except (AuthenticationError, ConfigurationError):
+                # Keep unattempted commits recoverable on subsequent pulls before aborting
+                for failed_commit in commits[idx:]:
+                    lei_feed.mark_failed_delivery(thread.track_id, 0, failed_commit)
+                lei_feed.save_delivery_info(thread.track_id, 0, latest_commit=commits[-1])
+                lei_feed.init_feed()
+                if delivered:
+                    manifest.update_activity(thread.track_id, delivered)
+                raise
+            if result and result not in (SKIPPED_BOZOFILTER, SKIPPED_NOOP_COMMIT):
+                delivered += 1
+
+        # Initialize feed state so subsequent pulls don't re-initialize
+        lei_feed.init_feed()
+
+        manifest.update_activity(thread.track_id, delivered)
+        logger.info('Delivered %d messages.', delivered)
+    finally:
+        disconnect_all_targets(ctx)
+        close_requests_session()
+        ctx.obj['targets'] = {}
 
 
 @track.command('list')

@@ -39,19 +39,22 @@ class OAuthFileCredentials(BaseCredentials):
     ) -> None:
         """Initialize file-backed OAuth credentials for a Google target.
 
+        Stores configuration and paths only; token loading and network
+        refresh are deferred until ``refresh()`` is called during
+        ``connect()`` so idle pulls perform no credential I/O.
+
         Args:
             identifier: Unique identifier for this target.
             credentials_file: Path to the Google OAuth credentials JSON file.
             token_file: Path to store/load the OAuth token.
             scopes: OAuth scopes to request when running interactive auth.
             interactive: If True, run OAuth flow interactively when needed.
-                         If False, record ``needs_auth`` instead (for GUI mode).
+                         If False, raise ``AuthenticationError`` on
+                         ``refresh()`` instead (for GUI/unattended mode).
             target_type: Target type string reported in AuthenticationError.
 
         Raises:
-            ConfigurationError: If credentials file path is empty or missing.
-            AuthenticationError: If token is expired/revoked and re-auth is needed,
-                                 or if an interactive OAuth flow fails.
+            ConfigurationError: If credentials file path is empty.
         """
         self._creds: OAuthCredentials | None = None
         super().__init__()  # type: ignore[no-untyped-call]
@@ -59,7 +62,6 @@ class OAuthFileCredentials(BaseCredentials):
         self._interactive = interactive
         self._scopes = list(scopes)
         self._target_type = target_type
-        self.needs_auth = False
 
         if not credentials_file:
             raise ConfigurationError(f"No credentials file specified for target '{identifier}'.")
@@ -67,59 +69,27 @@ class OAuthFileCredentials(BaseCredentials):
         self._credentials_file = Path(os.path.expandvars(credentials_file)).expanduser()
         self._token_file = Path(os.path.expandvars(os.fspath(token_file))).expanduser()
 
-        self._load_credentials()
+    def _load_token_file(self) -> bool:
+        """Load stored OAuth credentials from disk if not already loaded.
 
-    def _load_credentials(self) -> None:
-        """Load or refresh OAuth credentials for API access.
-
-        Attempts to load existing credentials from ``self._token_file``. If
-        not present or expired, refreshes with the stored refresh token or
-        initiates the OAuth flow using ``self._credentials_file``.
-
-        Raises:
-            ConfigurationError: If credentials file is not found.
-            AuthenticationError: If token is expired/revoked and re-auth is needed.
+        Returns:
+            True if credentials were loaded from disk during this call.
         """
+        if self._creds is not None or not self._token_file.exists():
+            return False
         # The file token.json stores the user's access and refresh tokens
-        if self._token_file.exists():
-            try:
-                self._creds = Credentials.from_authorized_user_file(str(self._token_file))  # type: ignore[no-untyped-call]
-            except Exception as e:
-                logger.warning('Failed to load OAuth token for %s from %s: %s', self.identifier, self._token_file, e)
-                self._creds = None
-
-        # If there are no (valid) credentials available, let the user log in
-        if not self._creds or not self._creds.valid:
-            if self._creds and self._creds.expired and self._creds.refresh_token:
-                try:
-                    self._creds.refresh(Request())  # type: ignore[no-untyped-call]
-                    self._save_token()
-                except RefreshError as e:
-                    logger.warning('OAuth token for target %s has expired or been revoked.', self.identifier)
-                    self._quarantine_token()
-                    self.needs_auth = True
-                    if not self._interactive:
-                        # In non-interactive mode, just return - caller will check needs_auth
-                        return
-                    raise AuthenticationError(
-                        f"OAuth token for '{self.identifier}' is invalid. Please re-authenticate.",
-                        target_id=self.identifier,
-                        target_type=self._target_type,
-                    ) from e
-            elif not self._credentials_file.exists():
-                raise ConfigurationError(
-                    f"Credentials file not found for target '{self.identifier}': {self._credentials_file}"
-                )
-            elif not self._interactive:
-                # In non-interactive mode (GUI), don't run OAuth flow
-                # Just mark as needing auth and return - caller will check needs_auth
-                self.needs_auth = True
-                return
-            else:
-                self.reauthenticate()
-                return
-
-        self.needs_auth = False
+        try:
+            self._creds = Credentials.from_authorized_user_file(str(self._token_file))  # type: ignore[no-untyped-call]
+            return True
+        except Exception as e:
+            logger.warning(
+                "Failed to load token file '%s' for target '%s': %s",
+                self._token_file,
+                self.identifier,
+                e,
+            )
+            self._creds = None
+            return False
 
     @property
     def token(self) -> str | None:
@@ -163,41 +133,56 @@ class OAuthFileCredentials(BaseCredentials):
             self._token_file.rename(invalid_token_file)
 
     def refresh(self, request: Any = None) -> None:
-        """Refresh the access token using the stored refresh token.
+        """Load stored credentials or refresh the access token.
+
+        On first call with an unloaded but still valid stored token, avoids
+        an unnecessary network refresh. Subsequent calls (such as when
+        ``google-auth`` retries after a mid-session HTTP 401) always refresh.
 
         Args:
             request: Optional Google auth transport request object.
 
         Raises:
-            ConfigurationError: If credentials file is missing during
-                                interactive re-authentication.
-            AuthenticationError: If refresh fails or no token is loaded in
-                                 non-interactive mode.
+            ConfigurationError: If client secrets file is missing when
+                                authentication is needed.
+            AuthenticationError: If refresh fails or authentication is needed
+                                 in non-interactive mode.
         """
-        if self._creds is None:
-            if self._interactive:
-                self.reauthenticate()
+        just_loaded = self._load_token_file()
+        if just_loaded and self._creds and self._creds.valid:
+            return
+
+        req = request or Request()
+        # If there are no (valid) credentials available, refresh or let the user log in
+        if self._creds and self._creds.refresh_token:
+            try:
+                self._creds.refresh(req)  # type: ignore[no-untyped-call]
+                self._save_token()
                 return
-            self.needs_auth = True
+            except RefreshError as e:
+                logger.warning('OAuth token for target %s has expired or been revoked.', self.identifier)
+                self._quarantine_token()
+                self._creds = None
+                if not self._interactive:
+                    # In non-interactive mode (GUI), fail fast so the UI can prompt re-auth
+                    raise AuthenticationError(
+                        f"OAuth token for '{self.identifier}' is invalid. Please re-authenticate.",
+                        target_id=self.identifier,
+                        target_type=self._target_type,
+                    ) from e
+
+        if not self._credentials_file.exists():
+            raise ConfigurationError(
+                f"Credentials file not found for target '{self.identifier}': {self._credentials_file}"
+            )
+        if not self._interactive:
+            # Never block unattended timers/GUI threads on a local browser server
             raise AuthenticationError(
                 f"Target '{self.identifier}' requires authentication.",
                 target_id=self.identifier,
                 target_type=self._target_type,
             )
-        req = request or Request()
-        try:
-            self._creds.refresh(req)  # type: ignore[no-untyped-call]
-        except RefreshError as e:
-            logger.warning('OAuth token for target %s has expired or been revoked.', self.identifier)
-            self._quarantine_token()
-            self.needs_auth = True
-            raise AuthenticationError(
-                f"Failed to refresh credentials for target '{self.identifier}': {e}",
-                target_id=self.identifier,
-                target_type=self._target_type,
-            ) from e
-        self._save_token()
-        self.needs_auth = False
+        self.reauthenticate()
 
     def reauthenticate(self) -> None:
         """Perform OAuth re-authentication flow.
@@ -218,14 +203,12 @@ class OAuthFileCredentials(BaseCredentials):
             flow = InstalledAppFlow.from_client_secrets_file(str(self._credentials_file), self._scopes)
             self._creds = flow.run_local_server(port=0)
         except Exception as e:
-            self.needs_auth = True
             raise AuthenticationError(
                 f"OAuth flow failed for target '{self.identifier}': {e}",
                 target_id=self.identifier,
                 target_type=self._target_type,
             ) from e
         self._save_token()
-        self.needs_auth = False
 
 
 def parse_token_command(command: Any, context: str) -> list[str]:

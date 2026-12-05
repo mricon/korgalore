@@ -812,6 +812,49 @@ class PIFeed:
         info = self._read_delivery_info(delivery_name)
         return bool(info and info.get('epochs'))
 
+    def has_pending_commits(self, delivery_name: str) -> bool:
+        """Return whether recorded feed state is ahead of a delivery pointer.
+
+        Compares cached epoch and latest-commit metadata in ``korgalore.feed``
+        against the delivery's state file without spawning ``git`` on idle
+        pulls. When an earlier pull updated the feed repository and recorded
+        the new tip but aborted or skipped a target due to a transient error,
+        subsequent pulls with no new upstream commits still see pending work
+        and resume delivery automatically.
+
+        Args:
+            delivery_name: Delivery identifier whose state file is inspected.
+
+        Returns:
+            True if the feed has recorded epochs or commits beyond the
+            delivery's last recorded position, False otherwise.
+        """
+        info = self._read_delivery_info(delivery_name)
+        if not info:
+            return False
+        deliv_epochs = info.get('epochs')
+        if not isinstance(deliv_epochs, dict) or not deliv_epochs:
+            return False
+
+        feed_state_file = self._get_state_file_path(delivery_name=None, suffix='feed')
+        if not feed_state_file.exists():
+            return False
+        try:
+            feed_epochs = self._read_feed_state(feed_state_file)['epochs']
+        except StateCorruptError:
+            # The delivery works out its new commits from git, not from this
+            # file, so running it is safe and nothing gets stranded.
+            return True
+
+        highest_feed_epoch = max(int(e) for e in feed_epochs)
+        highest_deliv_epoch = max(int(e) for e in deliv_epochs)
+        if highest_feed_epoch != highest_deliv_epoch:
+            return highest_feed_epoch > highest_deliv_epoch
+
+        feed_latest = feed_epochs[str(highest_feed_epoch)].get('latest_commit')
+        deliv_last = deliv_epochs[str(highest_deliv_epoch)].get('last')
+        return bool(feed_latest and feed_latest != deliv_last)
+
     def load_digest_sent(self, delivery_name: str) -> datetime | None:
         """Return when the last digest of a delivery was sent, or None if never."""
         info = self._read_delivery_info(delivery_name)

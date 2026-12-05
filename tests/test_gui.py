@@ -19,6 +19,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import liblore
+from korgalore import AuthenticationError
+from korgalore.gmail_target import SCOPES, GmailTarget
+from korgalore.google_creds import CommandCredentials, OAuthFileCredentials
+from korgalore.gui import target_can_reauthenticate
+from korgalore.imap_target import ImapTarget
+from korgalore.jmap_target import JmapTarget
 from tests.gui_helpers import make_app
 
 if TYPE_CHECKING:
@@ -373,3 +379,77 @@ class TestQuitStillShutsDown:
 
         node.shutdown.assert_called_once_with()
         node.cancel_active.assert_not_called()
+
+
+class TestTargetCanReauthenticate:
+    """Tests for GUI interactive reauthentication capability checks."""
+
+    def test_gmail_oauth_file_vs_token_command(self, tmp_path: Path) -> None:
+        creds = tmp_path / 'creds.json'
+        creds.write_text('{}')
+        oauth_target = GmailTarget(
+            'personal', OAuthFileCredentials('personal', str(creds), tmp_path / 'token.json', SCOPES)
+        )
+        cmd_target = GmailTarget('work', CommandCredentials('work', ['echo', 'tok']))
+
+        assert target_can_reauthenticate(oauth_target) is True
+        assert target_can_reauthenticate(cmd_target) is False
+
+    def test_imap_and_jmap_targets(self) -> None:
+        imap_oauth = ImapTarget('io', 'imap.example.com', 'u', auth_type='oauth2', client_id='cid', interactive=False)
+        imap_pw = ImapTarget('ip', 'imap.example.com', 'u', auth_type='password', password='pw')
+        jmap = JmapTarget('jmap', 'https://api.example.com/jmap/session', 'u', token='tok')
+
+        assert target_can_reauthenticate(imap_oauth) is True
+        assert target_can_reauthenticate(imap_pw) is False
+        assert target_can_reauthenticate(jmap) is False
+        assert target_can_reauthenticate(None) is False
+
+    def test_run_sync_recorded_auth_failure_shows_auth_button(self, tmp_path: Path) -> None:
+        """perform_pull() records target failures instead of raising; the GUI still asks to log in."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        file_target = GmailTarget('work', OAuthFileCredentials('work', str(creds_file), tmp_path / 'token.json', []))
+        app = make_app(sync_interval=300)
+        statuses: list[str] = []
+
+        def _pull(*args: Any, **kwargs: Any) -> tuple[dict[str, int], set[str]]:
+            app.ctx.obj['failed_targets'] = {
+                'work': AuthenticationError('bad token', target_id='work', target_type='gmail')
+            }
+            return {'other': 1}, {'<m@x>'}
+
+        with (
+            patch.object(app, '_check_reload_config'),
+            patch('korgalore.gui.refresh_subfolder_templates'),
+            patch.object(app, 'update_status', side_effect=lambda text, icon=None: statuses.append(text)),
+            patch('korgalore.gui.perform_pull', side_effect=_pull),
+            patch('korgalore.gui.get_target', return_value=file_target),
+            patch('korgalore.gui.GLib'),
+        ):
+            app.run_sync()
+
+        assert app.auth_needed_target == 'work'
+        assert statuses == ['Syncing...', 'Auth required: work']
+
+    def test_run_sync_auth_error_checks_can_reauthenticate(self) -> None:
+        cmd_target = GmailTarget('work', CommandCredentials('work', ['echo', 'tok']))
+        app = make_app(sync_interval=300)
+        statuses: list[str] = []
+
+        def _fail(*args: Any, **kwargs: Any) -> None:
+            raise AuthenticationError('bad token', target_id='work', target_type='gmail')
+
+        with (
+            patch.object(app, '_check_reload_config'),
+            patch('korgalore.gui.refresh_subfolder_templates'),
+            patch.object(app, 'update_status', side_effect=lambda text, icon=None: statuses.append(text)),
+            patch('korgalore.gui.perform_pull', side_effect=_fail),
+            patch('korgalore.gui.get_target', return_value=cmd_target),
+            patch('korgalore.gui.GLib') as mock_glib,
+        ):
+            app.run_sync()
+
+        assert app.auth_needed_target is None
+        assert statuses == ['Syncing...', 'Auth failed: work']
+        assert mock_glib.idle_add.call_count == 2  # only item_sync disable/re-enable
