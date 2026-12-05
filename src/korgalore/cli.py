@@ -349,20 +349,37 @@ def get_gmail_target(
     identifier: str,
     details: Mapping[str, Any],
     interactive: bool = True,
+    requires_modify: bool = False,
 ) -> GmailTarget:
-    """Create a Gmail target service instance."""
+    """Create a Gmail target service instance.
+
+    Args:
+        identifier: Target name from ``korgalore.toml``.
+        details: Target configuration mapping.
+        interactive: Whether interactive OAuth browser flows are permitted.
+        requires_modify: Whether ``gmail.modify`` scope is required for
+                         looking up and relabeling existing messages.
+
+    Returns:
+        Configured ``GmailTarget`` instance.
+
+    Raises:
+        click.Abort: If target configuration is invalid.
+    """
     try:
         creds = make_gmail_credentials(
             identifier=identifier,
             details=details,
             interactive=interactive,
             config_dir=get_xdg_config_dir(),
+            requires_modify=requires_modify,
         )
         gt = GmailTarget(
             identifier=identifier,
             creds=creds,
             message_date=details.get('message_date', DEFAULT_MESSAGE_DATE),
             never_mark_spam=details.get('never_mark_spam', False),
+            requires_modify=requires_modify,
         )
     except ConfigurationError as fe:
         logger.critical('Error: %s', str(fe))
@@ -400,6 +417,7 @@ def get_jmap_target(
     timeout: int,
     reqsession: requests.Session | None = None,
     message_date: str = DEFAULT_MESSAGE_DATE,
+    find_existing: bool = False,
 ) -> JmapTarget:
     """Create a JMAP target service instance."""
     if not server:
@@ -425,6 +443,7 @@ def get_jmap_target(
             timeout=timeout,
             reqsession=reqsession,
             message_date=message_date,
+            find_existing=find_existing,
         )
     except ConfigurationError as fe:
         logger.critical('Error: %s', str(fe))
@@ -739,7 +758,10 @@ def deliver_commit(
 
         if logger.isEnabledFor(logging.DEBUG):
             subject = msg_get_subject(msg) or '(no subject)'
-            logger.debug(' -> %s', subject)
+            if labels:
+                logger.debug(' -> %s (labels: %s)', subject, ', '.join(labels))
+            else:
+                logger.debug(' -> %s', subject)
         target.import_message(
             raw_message,
             labels=labels,

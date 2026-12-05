@@ -16,10 +16,12 @@ from unittest.mock import MagicMock, patch
 import click
 import pytest
 from click.testing import CliRunner
+from googleapiclient.errors import HttpError  # type: ignore[import-untyped]
 
-from korgalore import AuthenticationError, format_key_for_display
+from korgalore import AuthenticationError, InsufficientScopesError, format_key_for_display
 from korgalore.cli import auth, get_target, progress_file, pull
-from korgalore.gmail_target import GmailTarget, make_gmail_credentials
+from korgalore.gmail_target import MODIFY_SCOPES, GmailTarget, make_gmail_credentials
+from korgalore.google_creds import OAuthFileCredentials
 from tests.digest_helpers import make_ctx
 
 
@@ -176,3 +178,90 @@ def test_auth_without_terminal_says_to_use_one(on_terminal: bool, caplog: pytest
 
     assert result.exit_code == 1
     assert ('from a terminal' in caplog.text) is not on_terminal
+
+
+def test_auth_connects_target_successfully() -> None:
+    runner = CliRunner()
+    ctx_obj = {
+        'config': {'targets': {'test': {'type': 'gmail', 'credentials': 'creds.json'}}},
+        'targets': {},
+    }
+    with patch('korgalore.cli.get_target') as mock_gt:
+        target = MagicMock()
+        mock_gt.return_value = target
+        res = runner.invoke(auth, ['test'], obj=ctx_obj)
+        assert res.exit_code == 0
+        target.connect.assert_called_once()
+
+
+def test_auth_aborts_when_connect_raises_insufficient_scopes() -> None:
+    runner = CliRunner()
+    ctx_obj = {
+        'config': {'targets': {'test': {'type': 'gmail', 'credentials': 'creds.json'}}},
+        'targets': {},
+    }
+    with patch('korgalore.cli.get_target') as mock_gt:
+        target = MagicMock()
+        target.connect.side_effect = InsufficientScopesError('need modify', target_id='test', target_type='gmail')
+        mock_gt.return_value = target
+        res = runner.invoke(auth, ['test'], obj=ctx_obj)
+        assert res.exit_code == 1
+        target.connect.assert_called_once()
+
+
+def gmail_http_403_scope_error() -> HttpError:
+    resp = MagicMock()
+    resp.status = 403
+    return HttpError(resp, b'{"error": {"message": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}')
+
+
+def test_auth_gmail_scope_probe_403_reauthenticates(tmp_path: Path) -> None:
+    runner = CliRunner()
+    creds_path = tmp_path / 'creds.json'
+    creds_path.write_text('{}')
+    provider = OAuthFileCredentials('test', str(creds_path), str(tmp_path / 'token.json'), scopes=MODIFY_SCOPES)
+    provider._creds = MagicMock(valid=True, scopes=None, granted_scopes=None)
+    gt = GmailTarget('test', creds=provider, requires_modify=True)
+
+    probe_service = MagicMock()
+    probe_service.users().labels().list().execute.return_value = {'labels': []}
+    probe_service.users().messages().list().execute.side_effect = [
+        gmail_http_403_scope_error(),
+        {'messages': []},
+    ]
+    ctx_obj = {
+        'config': {'targets': {'test': {'type': 'gmail', 'credentials': str(creds_path)}}},
+        'targets': {},
+    }
+
+    with (
+        patch('korgalore.cli.get_target', return_value=gt),
+        patch('korgalore.gmail_target.build', return_value=probe_service),
+        patch.object(provider, 'reauthenticate') as mock_reauth,
+    ):
+        mock_reauth.side_effect = lambda: setattr(
+            provider, '_creds', MagicMock(valid=True, scopes=None, granted_scopes=None)
+        )
+        res = runner.invoke(auth, ['test'], obj=ctx_obj)
+        assert res.exit_code == 0
+        mock_reauth.assert_called_once()
+        assert probe_service.users().messages().list().execute.call_count == 2
+
+
+def test_auth_gmail_token_command_scope_probe_403_aborts() -> None:
+    runner = CliRunner()
+    ctx_obj = {
+        'config': {'targets': {'test': {'type': 'gmail', 'token_command': 'get-token'}}},
+        'targets': {},
+    }
+    probe_service = MagicMock()
+    probe_service.users().labels().list().execute.return_value = {'labels': []}
+    probe_service.users().messages().list().execute.side_effect = gmail_http_403_scope_error()
+    gt = GmailTarget('test', creds=MagicMock(valid=True), requires_modify=True)
+
+    with (
+        patch('korgalore.cli.get_target', return_value=gt),
+        patch('korgalore.gmail_target.build', return_value=probe_service),
+    ):
+        res = runner.invoke(auth, ['test'], obj=ctx_obj)
+        assert res.exit_code == 1

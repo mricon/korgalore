@@ -2,16 +2,18 @@
 
 import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from google.auth.exceptions import RefreshError
 
-from korgalore import AuthenticationError, ConfigurationError, RemoteError
+from korgalore import AuthenticationError, ConfigurationError, InsufficientScopesError, RemoteError
 from korgalore.google_creds import (
     CommandCredentials,
     OAuthFileCredentials,
+    default_scope_checker,
     parse_token_command,
     run_token_command,
 )
@@ -253,6 +255,205 @@ class TestOAuthFileCredentials:
         with pytest.raises(AuthenticationError, match='requires authentication'):
             provider.refresh()
         assert not provider.valid
+
+    def test_stored_token_insufficient_scopes_raises(self, tmp_path: Path) -> None:
+        """Non-interactive OAuthFileCredentials raises InsufficientScopesError when scopes missing."""
+        token = tmp_path / 'token.json'
+        token.write_text('{}')
+        mock_creds = MagicMock()
+        mock_creds.valid = True
+        mock_creds.scopes = ['https://example.invalid/scope.a']
+
+        with patch('korgalore.google_creds.Credentials') as mock_c:
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(tmp_path / 'creds.json'),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=False,
+            )
+            with pytest.raises(InsufficientScopesError):
+                provider.refresh()
+
+    def test_default_scope_checker_and_custom_checker(self, tmp_path: Path) -> None:
+        """Default checker validates normalized subsets and custom checkers override it."""
+        assert default_scope_checker(
+            ['https://example.invalid/scope.a/', 'https://example.invalid/scope.b'], TEST_SCOPES
+        )
+        assert default_scope_checker(None, TEST_SCOPES)
+        assert not default_scope_checker(['https://example.invalid/scope.a'], TEST_SCOPES)
+
+        token = tmp_path / 'token.json'
+        token.write_text('{}')
+        mock_creds = MagicMock()
+        mock_creds.valid = True
+        mock_creds.granted_scopes = ['https://example.invalid/scope.a']
+        called: list[tuple[object, list[str]]] = []
+
+        def custom_checker(granted: object, required: Sequence[str]) -> bool:
+            called.append((granted, list(required)))
+            return True
+
+        with patch('korgalore.google_creds.Credentials') as mock_c:
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(tmp_path / 'creds.json'),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=False,
+                scope_checker=custom_checker,
+            )
+            provider.refresh()
+            assert provider.valid
+
+        assert called == [
+            (['https://example.invalid/scope.a'], TEST_SCOPES),
+            (['https://example.invalid/scope.a'], TEST_SCOPES),
+        ]
+
+    def test_refresh_interactive_lacks_scopes_reauthenticates(self, tmp_path: Path) -> None:
+        """Interactive refresh calls reauthenticate when loaded token lacks scopes."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        token = tmp_path / 'token.json'
+        token.write_text('{}')
+        mock_creds = MagicMock()
+        mock_creds.valid = True
+        mock_creds.granted_scopes = ['https://example.invalid/scope.a']
+
+        with (
+            patch('korgalore.google_creds.Credentials') as mock_c,
+            patch.object(OAuthFileCredentials, 'reauthenticate') as mock_reauth,
+        ):
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(creds_file),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=True,
+            )
+            provider.refresh()
+            mock_reauth.assert_called_once()
+
+    def test_refresh_non_interactive_lacks_scopes_raises(self, tmp_path: Path) -> None:
+        """Non-interactive refresh raises InsufficientScopesError when loaded token lacks scopes."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        token = tmp_path / 'token.json'
+        token.write_text('{}')
+        mock_creds = MagicMock()
+        mock_creds.valid = True
+        mock_creds.granted_scopes = ['https://example.invalid/scope.a']
+
+        with (
+            patch('korgalore.google_creds.Credentials') as mock_c,
+            patch.object(OAuthFileCredentials, 'reauthenticate') as mock_reauth,
+        ):
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(creds_file),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=False,
+            )
+            with pytest.raises(InsufficientScopesError, match='kgl auth test'):
+                provider.refresh()
+            mock_reauth.assert_not_called()
+
+    def test_refresh_partial_granted_scopes_raises_when_non_interactive(self, tmp_path: Path) -> None:
+        """Partial granted_scopes after token refresh raises when non-interactive."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        token = tmp_path / 'token.json'
+        token.write_text('{"original": true}')
+        mock_creds = MagicMock()
+        mock_creds.valid = False
+        mock_creds.refresh_token = 'rtok'
+        mock_creds.scopes = TEST_SCOPES
+        mock_creds.granted_scopes = TEST_SCOPES
+
+        def partial_refresh(req: object) -> None:
+            mock_creds.granted_scopes = ['https://example.invalid/scope.a']
+
+        mock_creds.refresh.side_effect = partial_refresh
+
+        with patch('korgalore.google_creds.Credentials') as mock_c:
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(creds_file),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=False,
+            )
+            with pytest.raises(InsufficientScopesError, match='kgl auth test'):
+                provider.refresh()
+        assert token.read_text() == '{"original": true}'
+
+    def test_refresh_partial_granted_scopes_reauthenticates_when_interactive(self, tmp_path: Path) -> None:
+        """Partial granted_scopes after token refresh reauthenticates when interactive."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        token = tmp_path / 'token.json'
+        token.write_text('{"original": true}')
+        mock_creds = MagicMock()
+        mock_creds.valid = False
+        mock_creds.refresh_token = 'rtok'
+        mock_creds.scopes = TEST_SCOPES
+        mock_creds.granted_scopes = TEST_SCOPES
+
+        def partial_refresh(req: object) -> None:
+            mock_creds.granted_scopes = ['https://example.invalid/scope.a']
+
+        mock_creds.refresh.side_effect = partial_refresh
+
+        with (
+            patch('korgalore.google_creds.Credentials') as mock_c,
+            patch.object(OAuthFileCredentials, 'reauthenticate') as mock_reauth,
+        ):
+            mock_c.from_authorized_user_file.return_value = mock_creds
+            provider = OAuthFileCredentials(
+                'test',
+                str(creds_file),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=True,
+            )
+            provider.refresh()
+            mock_reauth.assert_called_once()
+        assert token.read_text() == '{"original": true}'
+
+    def test_reauthenticate_partial_consent_raises_without_saving(self, tmp_path: Path) -> None:
+        """Partial browser consent raises InsufficientScopesError before saving token."""
+        creds_file = tmp_path / 'creds.json'
+        creds_file.write_text('{}')
+        token = tmp_path / 'token.json'
+        token.write_text('{"old": true}')
+
+        partial_creds = MagicMock()
+        partial_creds.granted_scopes = ['https://example.invalid/scope.a']
+        mock_flow = MagicMock()
+        mock_flow.run_local_server.return_value = partial_creds
+
+        with patch(
+            'korgalore.google_creds.InstalledAppFlow.from_client_secrets_file', return_value=mock_flow
+        ) as mock_fc:
+            provider = OAuthFileCredentials(
+                'test',
+                str(creds_file),
+                token,
+                scopes=TEST_SCOPES,
+                interactive=True,
+            )
+            with pytest.raises(InsufficientScopesError, match='kgl auth test'):
+                provider.reauthenticate()
+            mock_fc.assert_called_once_with(str(creds_file), TEST_SCOPES)
+        assert provider._creds is None
+        assert token.read_text() == '{"old": true}'
 
 
 class TestOAuthFileCredentialsRefresh:

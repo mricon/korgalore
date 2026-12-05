@@ -35,6 +35,7 @@ class DummyTarget:
         feed_name: str | None = None,
         delivery_name: str | None = None,
         subfolder: str | None = None,
+        initial_labels: list[str] | None = None,
     ) -> Any:
         """Discard the message.
 
@@ -44,6 +45,7 @@ class DummyTarget:
             feed_name: Ignored.
             delivery_name: Ignored.
             subfolder: Ignored (no folder concept).
+            initial_labels: Ignored.
 
         Returns:
             None

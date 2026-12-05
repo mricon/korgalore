@@ -85,6 +85,7 @@ class MaildirTarget:
         feed_name: str | None = None,
         delivery_name: str | None = None,
         subfolder: str | None = None,
+        initial_labels: list[str] | None = None,
     ) -> Any:
         """Import message to maildir.
 
@@ -94,6 +95,7 @@ class MaildirTarget:
             feed_name: Optional feed name for trace header
             delivery_name: Optional delivery name for trace header
             subfolder: Optional subfolder path relative to base maildir
+            initial_labels: Ignored for maildir (single folder per target)
 
         Returns:
             Message key from maildir

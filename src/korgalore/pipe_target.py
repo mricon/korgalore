@@ -63,6 +63,7 @@ class PipeTarget:
         feed_name: str | None = None,
         delivery_name: str | None = None,
         subfolder: str | None = None,
+        initial_labels: list[str] | None = None,
     ) -> Any:
         """Pipe message to the configured command.
 
@@ -72,6 +73,7 @@ class PipeTarget:
             feed_name: Optional feed name for trace header
             delivery_name: Optional delivery name for trace header
             subfolder: Ignored for pipe target (no folder concept)
+            initial_labels: Ignored for pipe target
 
         Returns:
             Return code from the command

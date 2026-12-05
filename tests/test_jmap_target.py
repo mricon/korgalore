@@ -384,13 +384,33 @@ class TestJmapTargetImportMessage:
         received_at = datetime.strptime(email['receivedAt'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
         assert before <= received_at <= after
 
-    def test_import_already_exists(self, jmap_mailboxes: JmapTarget, mock_post: MagicMock) -> None:
+    def test_import_already_exists_adds_configured_folders(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """A server-side duplicate still gets the folders the delivery asks for."""
+        mock_post.side_effect = [
+            upload_response(),
+            import_response({'notCreated': {'msg1': {'type': 'alreadyExists', 'existingId': 'existing-789'}}}),
+            json_response({'methodResponses': []}),
+        ]
+
+        assert jmap_mailboxes.import_message(b'Test', ['archive']) == {'id': 'existing-789'}
+        assert mock_post.call_count == 3
+        set_call = mock_post.call_args_list[2][1]['json']
+        assert set_call['methodCalls'][0][0] == 'Email/set'
+        assert set_call['methodCalls'][0][1]['update']['existing-789'] == {'mailboxIds/mb-3': True}
+
+    def test_import_already_exists_without_labels_leaves_message_alone(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """INBOX is only where new mail lands by default; an archived copy must stay archived."""
         mock_post.side_effect = [
             upload_response(),
             import_response({'notCreated': {'msg1': {'type': 'alreadyExists', 'existingId': 'existing-789'}}}),
         ]
 
-        assert jmap_mailboxes.import_message(b'Test', ['inbox']) == {'id': 'existing-789'}
+        assert jmap_mailboxes.import_message(b'Test', []) == {'id': 'existing-789'}
+        assert mock_post.call_count == 2  # upload + import, no Email/set
 
     @pytest.mark.parametrize(
         ('import_result', 'message'),
@@ -491,3 +511,222 @@ class TestJmapTargetDeduplication:
 
         assert result == {'id': 'new-email-id'}
         assert mock_post.call_count == 2  # upload + import only
+
+
+class TestJmapIntraPullDedup:
+    """Tests for JmapTarget per-pull session cache."""
+
+    def test_intra_pull_dedup_skips_duplicate(self, jmap_mailboxes: JmapTarget, mock_post: MagicMock) -> None:
+        """Second delivery of same Message-ID in same pull with same folder makes 0 HTTP calls."""
+        mock_post.side_effect = [query_response([]), upload_response(), created('email-1')]
+        raw = b'From: a@b.com\r\nMessage-ID: <test@example.com>\r\n\r\nBody'
+
+        res1 = jmap_mailboxes.import_message(raw, ['inbox'])
+        assert res1 == {'id': 'email-1'}
+        assert mock_post.call_count == 3
+
+        # Second delivery of same message with same folder
+        res2 = jmap_mailboxes.import_message(raw, ['inbox'])
+        assert res2 == {'id': 'email-1', 'skipped': True}
+        assert mock_post.call_count == 3  # No additional HTTP calls
+
+    def test_intra_pull_dedup_adds_missing_mailbox(self, jmap_mailboxes: JmapTarget, mock_post: MagicMock) -> None:
+        """Second delivery of same Message-ID in same pull with new folder calls Email/set."""
+        mock_post.side_effect = [
+            query_response([]),
+            upload_response(),
+            created('email-1'),
+            json_response({'methodResponses': []}),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <test@example.com>\r\n\r\nBody'
+
+        jmap_mailboxes.import_message(raw, ['inbox'])
+        res2 = jmap_mailboxes.import_message(raw, ['inbox', 'archive'])
+
+        assert res2 == {'id': 'email-1', 'modified': True}
+        assert mock_post.call_count == 4
+        # Fourth call is Email/set adding mb-3 (archive)
+        set_call = mock_post.call_args_list[3][1]['json']
+        assert set_call['methodCalls'][0][0] == 'Email/set'
+        assert set_call['methodCalls'][0][1]['update']['email-1'] == {'mailboxIds/mb-3': True}
+
+    def test_cross_pull_preexisting_archived_message_skips_initial_labels(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """Archived account-wide message gets only literal folders, skipping initial_labels and upload."""
+        mock_post.side_effect = [
+            query_response([]),  # _check_message_exists in mb-3 (archive): not there
+            query_response(['existing-archived']),  # _find_existing_message account-wide: found
+            json_response({'methodResponses': [['Email/set', {'updated': {'existing-archived': None}}, 'call-set']]}),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <arch@example.com>\r\n\r\nBody'
+
+        res1 = jmap_mailboxes.import_message(raw, ['archive'], initial_labels=['inbox'])
+        assert res1 == {'id': 'existing-archived', 'modified': True}
+        assert mock_post.call_count == 3
+        query_call = mock_post.call_args_list[1][1]['json']['methodCalls'][0][1]
+        assert query_call['filter'] == {'header': ['Message-ID', '<arch@example.com>']}
+        set_call = mock_post.call_args_list[2][1]['json']['methodCalls'][0][1]
+        assert set_call['update'] == {'existing-archived': {'mailboxIds/mb-3': True}}
+
+        # Same message delivered again in same pull with ['archive'] makes 0 HTTP calls
+        res2 = jmap_mailboxes.import_message(raw, ['archive'], initial_labels=['inbox'])
+        assert res2 == {'id': 'existing-archived', 'skipped': True}
+        assert mock_post.call_count == 3
+
+    def test_rule_labels_stay_off_old_message_first_seen_without_them(self, mock_post: MagicMock) -> None:
+        """An old message must be recognised even when the first delivery has no rule labels.
+
+        A cross-posted message can reach two deliveries in one pull, and only
+        the second may match a rule. If the first one imported blindly, the
+        cache would call the message new and the second would add INBOX to
+        mail that was archived long ago.
+        """
+        target = make_connected(find_existing=True)
+        target._mailbox_map = dict(MAILBOX_MAP)
+        mock_post.side_effect = [
+            query_response([]),  # _check_message_exists in mb-2 (sent): not there
+            query_response(['existing-archived']),  # _find_existing_message account-wide: found
+            json_response({'methodResponses': [['Email/set', {'updated': {'existing-archived': None}}, 'call-set']]}),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <arch@example.com>\r\n\r\nBody'
+
+        res1 = target.import_message(raw, ['sent'])
+        res2 = target.import_message(raw, ['sent'], initial_labels=['inbox'])
+
+        assert res1 == {'id': 'existing-archived', 'modified': True}
+        assert res2 == {'id': 'existing-archived', 'skipped': True}
+        # One Email/set for the folder the delivery names; no upload, no inbox
+        assert mock_post.call_count == 3
+        set_call = mock_post.call_args_list[2][1]['json']['methodCalls'][0][1]
+        assert set_call['update'] == {'existing-archived': {'mailboxIds/mb-2': True}}
+
+    def test_no_account_search_without_rules(self, jmap_mailboxes: JmapTarget, mock_post: MagicMock) -> None:
+        """A target without rules must not pay for an account-wide query on every message."""
+        mock_post.side_effect = [query_response([]), upload_response(), created()]
+
+        jmap_mailboxes.import_message(b'From: a@b.com\r\nMessage-ID: <new@example.com>\r\n\r\nBody', ['sent'])
+
+        assert mock_post.call_count == 3
+
+    def test_archived_copy_without_labels_stays_archived(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """A rule's INBOX is for new mail only; with no labels there is nothing to add to the old copy."""
+        mock_post.side_effect = [
+            query_response([]),  # _check_message_exists in mb-1 (inbox): not there
+            query_response(['existing-archived']),  # _find_existing_message: archived copy
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <arch@example.com>\r\n\r\nBody'
+
+        res = jmap_mailboxes.import_message(raw, [], initial_labels=['inbox'])
+
+        assert res == {'id': 'existing-archived', 'skipped': True}
+        assert mock_post.call_count == 2  # no Email/set, no upload
+
+    def test_rule_labels_replace_default_inbox_for_new_mail(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """INBOX is only the fallback when nothing else says where a message goes."""
+        mock_post.side_effect = [
+            query_response([]),  # _check_message_exists in mb-3 (archive)
+            query_response([]),  # _find_existing_message: not anywhere
+            upload_response(),
+            created('new-id'),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <new@example.com>\r\n\r\nBody'
+
+        jmap_mailboxes.import_message(raw, [], initial_labels=['archive'])
+
+        import_call = mock_post.call_args_list[3][1]['json']['methodCalls'][0][1]
+        assert import_call['emails']['msg1']['mailboxIds'] == {'mb-3': True}
+
+    def test_cross_pull_preexisting_not_found_falls_back_to_import(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """If account-wide Email/set returns notFound, import_message falls back to upload+import."""
+        mock_post.side_effect = [
+            query_response([]),
+            query_response(['vanished-id']),
+            json_response(
+                {
+                    'methodResponses': [
+                        ['Email/set', {'notUpdated': {'vanished-id': {'type': 'notFound'}}}, 'call-set'],
+                    ]
+                }
+            ),
+            upload_response('blob-fallback'),
+            created('new-id'),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <vanish@example.com>\r\n\r\nBody'
+
+        res = jmap_mailboxes.import_message(raw, ['archive'], initial_labels=['inbox'])
+        assert res == {'id': 'new-id'}
+        assert mock_post.call_count == 5
+        import_call = mock_post.call_args_list[4][1]['json']['methodCalls'][0][1]
+        assert import_call['emails']['msg1']['mailboxIds'] == {'mb-3': True, 'mb-1': True}
+
+    def test_intra_pull_add_mailboxes_not_found_falls_back_to_import(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock
+    ) -> None:
+        """If cached intra-pull Email/set returns notFound, cache is dropped and upload+import runs."""
+        mock_post.side_effect = [
+            query_response([]),
+            upload_response('blob-1'),
+            created('email-1'),
+            json_response(
+                {'methodResponses': [['Email/set', {'notUpdated': {'email-1': {'type': 'notFound'}}}, 'call-set']]}
+            ),
+            query_response([]),
+            upload_response('blob-2'),
+            created('email-2'),
+        ]
+        raw = b'From: a@b.com\r\nMessage-ID: <gone@example.com>\r\n\r\nBody'
+
+        jmap_mailboxes.import_message(raw, ['inbox'])
+        res2 = jmap_mailboxes.import_message(raw, ['archive'])
+        assert res2 == {'id': 'email-2'}
+        assert jmap_mailboxes._imported_msgids['gone@example.com'][0] == 'email-2'
+
+    @pytest.mark.parametrize(
+        'response_or_exc',
+        [
+            requests.RequestException('boom'),
+            json_response({'methodResponses': [['error', {'type': 'serverFail'}, 'call-set']]}),
+            json_response(
+                {'methodResponses': [['Email/set', {'notUpdated': {'e1': {'type': 'forbidden'}}}, 'call-set']]}
+            ),
+        ],
+        ids=['http-error', 'jmap-error', 'not-updated'],
+    )
+    def test_add_mailboxes_errors_raise_remote_error(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock, response_or_exc: Any
+    ) -> None:
+        """_add_mailboxes raises RemoteError on transport, JMAP error, or non-notFound failures."""
+        if isinstance(response_or_exc, Exception):
+            mock_post.side_effect = response_or_exc
+        else:
+            mock_post.return_value = response_or_exc
+
+        with pytest.raises(RemoteError):
+            jmap_mailboxes._add_mailboxes('e1', ['mb-1'])
+
+    @pytest.mark.parametrize(
+        'response_or_exc',
+        [
+            requests.RequestException('boom'),
+            json_response({'methodResponses': [['error', {'type': 'serverFail'}, 'call-0']]}),
+        ],
+        ids=['http-error', 'jmap-error'],
+    )
+    def test_find_existing_message_errors_raise_remote_error(
+        self, jmap_mailboxes: JmapTarget, mock_post: MagicMock, response_or_exc: Any
+    ) -> None:
+        """_find_existing_message fails closed with RemoteError on HTTP or JMAP error."""
+        if isinstance(response_or_exc, Exception):
+            mock_post.side_effect = response_or_exc
+        else:
+            mock_post.return_value = response_or_exc
+
+        with pytest.raises(RemoteError):
+            jmap_mailboxes._find_existing_message('<msg@example.com>')

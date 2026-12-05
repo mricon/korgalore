@@ -9,8 +9,8 @@ import pytest
 from google.auth.credentials import Credentials as BaseCredentials
 from googleapiclient.errors import HttpError  # type: ignore[import-untyped]
 
-from korgalore import AuthenticationError, ConfigurationError, RemoteError
-from korgalore.gmail_target import SCOPES, GmailTarget, make_gmail_credentials
+from korgalore import AuthenticationError, ConfigurationError, InsufficientScopesError, RemoteError
+from korgalore.gmail_target import MODIFY_SCOPES, SCOPES, GmailTarget, has_gmail_scopes, make_gmail_credentials
 from korgalore.google_creds import CommandCredentials, OAuthFileCredentials
 
 
@@ -428,3 +428,295 @@ class TestMakeGmailCredentials:
 
         mock_credentials.from_authorized_user_file.assert_called_once_with(str(default_token))
         assert creds._scopes == SCOPES
+
+    def test_requires_modify_uses_modify_scopes_and_gmail_checker(self, tmp_path: Path) -> None:
+        """requires_modify=True selects MODIFY_SCOPES and Gmail scope equivalence checker."""
+        creds = make_gmail_credentials(
+            'work',
+            {'credentials': str(tmp_path / 'creds.json'), 'token': str(tmp_path / 'token.json')},
+            UNUSED_CONFIG_DIR,
+            requires_modify=True,
+        )
+
+        assert isinstance(creds, OAuthFileCredentials)
+        assert creds._scopes == MODIFY_SCOPES
+        assert creds._scope_checker is has_gmail_scopes
+
+    def test_has_gmail_scopes_hierarchy(self) -> None:
+        """Higher-privilege Gmail scopes satisfy lower-privilege required scopes."""
+        assert has_gmail_scopes(['https://mail.google.com/'], MODIFY_SCOPES)
+        assert has_gmail_scopes(['https://www.googleapis.com/auth/gmail.modify'], SCOPES)
+        assert has_gmail_scopes(
+            ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.insert'],
+            SCOPES,
+        )
+        assert has_gmail_scopes(
+            ['https://www.googleapis.com/auth/gmail.metadata', 'https://www.googleapis.com/auth/gmail.insert'],
+            SCOPES,
+        )
+        assert not has_gmail_scopes(['https://www.googleapis.com/auth/gmail.labels'], SCOPES)
+        assert not has_gmail_scopes(SCOPES, MODIFY_SCOPES)
+
+
+class TestGmailTargetDedupAndScopes:
+    """Tests for intra-pull dedup cache and scope handling."""
+
+    def test_intra_pull_dedup_skips_duplicate(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """Subsequent deliveries of same message in same pull with same labels make 0 RPCs."""
+        target, service = gmail_labels
+        service.users().messages().import_().execute.return_value = {'id': 'msg-1'}
+        raw = b'Message-ID: <test@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        res1 = target.import_message(raw, ['INBOX'])
+        assert res1 == {'id': 'msg-1'}
+        assert service.users().messages().import_().execute.call_count == 1
+
+        # Second delivery of same message with same label in same pull
+        res2 = target.import_message(raw, ['INBOX'])
+        assert res2 == {'id': 'msg-1', 'skipped': True}
+        assert service.users().messages().import_().execute.call_count == 1
+        service.users().messages().modify.assert_not_called()
+
+    def test_intra_pull_dedup_adds_missing_labels(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """Subsequent delivery with new label modifies the message."""
+        target, service = gmail_labels
+        target.requires_modify = True
+        service.users().messages().list.return_value.execute.return_value = {'messages': []}
+        service.users().messages().import_.return_value.execute.return_value = {'id': 'msg-1'}
+        service.users().messages().modify.return_value.execute.return_value = {'id': 'msg-1', 'modified': True}
+        raw = b'Message-ID: <test@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        target.import_message(raw, ['INBOX'])
+        res2 = target.import_message(raw, ['INBOX', 'MyLabel'])
+
+        assert res2 == {'id': 'msg-1', 'modified': True}
+        service.users().messages().modify.assert_called_once_with(
+            userId='me', id='msg-1', body={'addLabelIds': ['Label_123']}
+        )
+
+    def test_pre_existing_message_omits_unread_and_skips_initial(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """Pre-existing message found via list: skips initial_labels and omits UNREAD."""
+        target, service = gmail_labels
+        target.requires_modify = True
+        service.users().messages().list.return_value.execute.return_value = {'messages': [{'id': 'existing-msg'}]}
+        service.users().messages().modify.return_value.execute.return_value = {'id': 'existing-msg'}
+        raw = b'Message-ID: <pre@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        res = target.import_message(raw, ['MyLabel', 'UNREAD'], initial_labels=['INBOX'])
+
+        assert res == {'id': 'existing-msg'}
+        service.users().messages().import_.assert_not_called()
+        # Initial label INBOX was skipped, UNREAD was omitted, only MyLabel was added
+        service.users().messages().modify.assert_called_once_with(
+            userId='me', id='existing-msg', body={'addLabelIds': ['Label_123']}
+        )
+
+    def test_rule_labels_stay_off_old_message_first_seen_without_them(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """An old message must be recognised even when the first delivery has no rule labels.
+
+        A cross-posted message can reach two deliveries in one pull, and only
+        the second may match a rule. If the first one imported blindly, the
+        cache would call the message new and the second would add INBOX to
+        mail that was archived long ago.
+        """
+        target, service = gmail_labels
+        target.requires_modify = True
+        messages = service.users().messages()
+        messages.list.return_value.execute.return_value = {'messages': [{'id': 'old-msg'}]}
+        messages.modify.return_value.execute.return_value = {'id': 'old-msg'}
+        raw = b'Message-ID: <old@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        target.import_message(raw, ['MyLabel'])
+        res = target.import_message(raw, ['MyLabel'], initial_labels=['INBOX', 'UNREAD'])
+
+        assert res == {'id': 'old-msg', 'skipped': True}
+        messages.import_.assert_not_called()
+        messages.modify.assert_called_once_with(userId='me', id='old-msg', body={'addLabelIds': ['Label_123']})
+
+    def test_http_403_scope_error_translation(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """HTTP 403 with ACCESS_TOKEN_SCOPE_INSUFFICIENT translates to InsufficientScopesError."""
+        target, service = gmail_labels
+        service.users().messages().import_().execute.side_effect = http_error(
+            403, b'{"error": {"message": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}'
+        )
+
+        with pytest.raises(InsufficientScopesError):
+            target.import_message(b'Test', ['INBOX'])
+
+    def test_http_401_auth_error_translation(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """HTTP 401 translates to AuthenticationError when can_reauthenticate is True."""
+        target, service = gmail_labels
+        target.creds = MagicMock(spec=OAuthFileCredentials)
+        service.users().messages().import_().execute.side_effect = http_error(401, b'Unauthorized')
+
+        with pytest.raises(AuthenticationError):
+            target.import_message(b'Test', ['INBOX'])
+
+    def test_pre_existing_empty_modify_labels_caches_empty_applied_set(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """Skipping pre-existing message with no non-UNREAD labels leaves UNREAD uncached."""
+        target, service = gmail_labels
+        target.requires_modify = True
+        service.users().messages().list.return_value.execute.return_value = {'messages': [{'id': 'existing-msg'}]}
+        service.users().messages().modify.return_value.execute.return_value = {'id': 'existing-msg'}
+        raw = b'Message-ID: <pre2@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        res1 = target.import_message(raw, ['UNREAD'], initial_labels=['INBOX'])
+        assert res1 == {'id': 'existing-msg', 'skipped': True}
+        assert target._imported_msgids['pre2@example.com'] == ('existing-msg', set(), False)
+        service.users().messages().modify.assert_not_called()
+
+        res2 = target.import_message(raw, ['MyLabel', 'UNREAD'])
+        assert res2 == {'id': 'existing-msg'}
+        service.users().messages().modify.assert_called_once_with(
+            userId='me', id='existing-msg', body={'addLabelIds': ['Label_123']}
+        )
+
+    def test_intra_pull_non_modify_fallthrough_preserves_prior_applied_labels(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """Falling through to import_ without modify unions prior applied labels in cache."""
+        target, service = gmail_labels
+        target.requires_modify = False
+        service.users().messages().import_.return_value.execute.return_value = {'id': 'msg-1'}
+        raw = b'Message-ID: <cross@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        target.import_message(raw, ['INBOX', 'MyLabel'])
+        target.import_message(raw, ['UNREAD'])
+        res3 = target.import_message(raw, ['INBOX'])
+
+        assert res3 == {'id': 'msg-1', 'skipped': True}
+        assert service.users().messages().import_.call_count == 2
+        assert target._imported_msgids['cross@example.com'] == ('msg-1', {'INBOX', 'Label_123', 'UNREAD'}, True)
+
+    def test_intra_pull_non_modify_reimport_keeps_unread(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """A re-import replaces the read state, so it must repeat what this pull already applied.
+
+        Gmail merges ordinary labels from a duplicate import, but a duplicate
+        import without UNREAD marks the message read. A later cross-post in
+        the same pull must not mark read what an earlier feed delivered unread.
+        """
+        target, service = gmail_labels
+        target.requires_modify = False
+        service.users().messages().import_.return_value.execute.return_value = {'id': 'msg-1'}
+        raw = b'Message-ID: <cross@example.com>\r\nSubject: Hi\r\n\r\nBody'
+
+        target.import_message(raw, ['INBOX', 'UNREAD'])
+        target.import_message(raw, ['MyLabel'])
+
+        second_body = service.users().messages().import_.call_args_list[-1].kwargs['body']
+        assert set(second_body['labelIds']) == {'INBOX', 'UNREAD', 'Label_123'}
+
+    def test_reauthenticate_clears_dedup_cache(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """GmailTarget.reauthenticate() clears _imported_msgids."""
+        target, service = gmail_labels
+        target.creds = MagicMock(spec=OAuthFileCredentials)
+        service.users().messages().import_().execute.return_value = {'id': 'msg-1'}
+        target.import_message(b'Message-ID: <reauth@example.com>\r\n\r\nBody', ['INBOX'])
+        assert target._imported_msgids
+
+        target.reauthenticate()
+        assert target._imported_msgids == {}
+
+    def test_connect_probes_messages_list_only_when_requires_modify(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """connect() probes messages().list() only when requires_modify is True."""
+        target, service = gmail_labels
+        with patch('korgalore.gmail_target.build', return_value=service):
+            target.service = None
+            target.connect()
+            service.users().labels().list.assert_called_once_with(userId='me')
+            service.users().messages().list.assert_not_called()
+
+            target.service = None
+            target._label_map = None
+            target.requires_modify = True
+            target.connect()
+            service.users().messages().list.assert_called_once()
+
+    def test_http_403_scope_error_action_by_credential_type(self, gmail_labels: tuple[GmailTarget, MagicMock]) -> None:
+        """HTTP 403 insufficient scope message tailors remediation to credential type."""
+        target, service = gmail_labels
+        target.requires_modify = True
+        service.users().messages().list().execute.side_effect = http_error(
+            403, b'{"error": {"message": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}'
+        )
+
+        with patch('korgalore.gmail_target.build', return_value=service):
+            target.creds = MagicMock(spec=OAuthFileCredentials)
+            target.creds.interactive = False
+            target.service = None
+            with pytest.raises(InsufficientScopesError, match='kgl auth test'):
+                target.connect()
+            assert target.service is None
+
+            target.creds = MagicMock(spec=OAuthFileCredentials)
+            target.creds.interactive = True
+            target.service = None
+            with pytest.raises(InsufficientScopesError, match='kgl auth test'):
+                target.connect()
+            assert target.service is None
+            target.creds.reauthenticate.assert_called_once()
+
+            target.creds = CommandCredentials('test', ['echo', 'tok'])
+            target.service = None
+            with pytest.raises(InsufficientScopesError, match='token_command'):
+                target.connect()
+            assert target.service is None
+
+    def test_connect_scope_probe_403_interactive_reauth_retries_and_succeeds(
+        self, gmail_labels: tuple[GmailTarget, MagicMock]
+    ) -> None:
+        """connect() catches InsufficientScopesError, reauthenticates, and retries once."""
+        target, _ = gmail_labels
+        target.requires_modify = True
+        creds = MagicMock(spec=OAuthFileCredentials)
+        creds.interactive = True
+        creds.valid = True
+        target.creds = creds
+        target.service = None
+
+        service1 = MagicMock()
+        service1.users().labels().list().execute.return_value = {'labels': []}
+        service1.users().messages().list().execute.side_effect = http_error(
+            403, b'{"error": {"message": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}'
+        )
+
+        service2: Any = MagicMock()
+        service2.users().labels().list().execute.return_value = {'labels': [{'id': 'INBOX', 'name': 'INBOX'}]}
+        service2.users().messages().list().execute.return_value = {'messages': []}
+
+        with patch('korgalore.gmail_target.build', side_effect=[service1, service2]):
+            target.connect()
+
+        creds.reauthenticate.assert_called_once()
+        assert target.service is service2
+        assert target._label_map == {'INBOX': 'INBOX'}
+
+    def test_vanished_message_falls_back_to_full_import(self) -> None:
+        """A copy deleted between the search and modify() is imported like new mail, with all its options."""
+        target, _ = make_target(message_date='import', never_mark_spam=True, requires_modify=True)
+        service = MagicMock()
+        target.service = service
+        target._label_map = {'INBOX': 'INBOX', 'MyLabel': 'Label_123'}
+        messages = service.users.return_value.messages.return_value
+
+        raw_vanished = b'Message-ID: <vanished@example.com>\r\nSubject: Gone\r\n\r\nBody'
+        messages.list.return_value.execute.return_value = {'messages': [{'id': 'msg-gone'}]}
+        messages.modify.return_value.execute.side_effect = http_error(404, b'Not Found')
+        messages.import_.return_value.execute.return_value = {'id': 'msg-reimported'}
+
+        res = target.import_message(raw_vanished, ['MyLabel'], initial_labels=['INBOX'])
+
+        assert res == {'id': 'msg-reimported'}
+        messages.modify.assert_called_once_with(userId='me', id='msg-gone', body={'addLabelIds': ['Label_123']})
+        import_kwargs = messages.import_.call_args[1]
+        assert import_kwargs['internalDateSource'] == 'receivedTime'
+        assert import_kwargs['neverMarkSpam'] is True
+        assert import_body(service)['labelIds'] == ['Label_123', 'INBOX']

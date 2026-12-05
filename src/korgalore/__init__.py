@@ -130,6 +130,10 @@ class AuthenticationError(KorgaloreError):
         self.target_type = target_type
 
 
+class InsufficientScopesError(AuthenticationError):
+    """Raised when target credentials lack required OAuth scopes."""
+
+
 def _init_git_user_agent() -> None:
     """Check git is available and set GIT_HTTP_USER_AGENT environment variable.
 

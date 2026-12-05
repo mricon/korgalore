@@ -75,6 +75,19 @@ class TestRawMessage:
             assert msg.message_id == expected
         assert extract.call_count <= 1
 
+    @pytest.mark.parametrize(
+        ('raw', 'expected'),
+        [
+            pytest.param(b'Message-ID: <abc@example.com>\r\n\r\nBody', 'abc@example.com', id='brackets-dropped'),
+            pytest.param(b'Message-ID: bare@example.com\r\n\r\nBody', 'bare@example.com', id='bracketless'),
+            pytest.param(b'Message-ID: <>\r\n\r\nBody', None, id='empty-brackets-is-none'),
+            pytest.param(b'From: test@example.com\r\n\r\nBody', None, id='missing-is-none'),
+        ],
+    )
+    def test_bare_message_id(self, raw: bytes, expected: str | None) -> None:
+        """The per-pull dedup caches key on the ID without brackets."""
+        assert RawMessage(raw).bare_message_id == expected
+
     def test_parsed_property(self) -> None:
         """Parsed property returns EmailMessage object."""
         raw = b'From: test@example.com\r\nSubject: Test\r\n\r\nBody'

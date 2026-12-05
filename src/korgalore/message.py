@@ -125,6 +125,13 @@ class RawMessage:
                 pass
         return self._message_id
 
+    @property
+    def bare_message_id(self) -> str | None:
+        """Return the Message-ID without angle brackets, or None if there is none."""
+        if self.message_id is None:
+            return None
+        return self.message_id.strip('<>').strip() or None
+
     def delivery_date(self, message_date: str) -> datetime | None:
         """Return the date a target should store, as an aware UTC datetime.
 

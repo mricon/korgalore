@@ -258,6 +258,7 @@ class ImapTarget:
         feed_name: str | None = None,
         delivery_name: str | None = None,
         subfolder: str | None = None,
+        initial_labels: list[str] | None = None,
     ) -> Any:
         """Import raw email message to IMAP server.
 
@@ -267,6 +268,7 @@ class ImapTarget:
             feed_name: Optional feed name for trace header
             delivery_name: Optional delivery name for trace header
             subfolder: Optional subfolder path relative to target's folder
+            initial_labels: Ignored for IMAP (single folder only)
 
         Returns:
             IMAP response from APPEND command

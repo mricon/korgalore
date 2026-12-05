@@ -3,7 +3,7 @@
 import logging
 import os
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +14,43 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
-from korgalore import AuthenticationError, ConfigurationError, RemoteError, atomic_write, split_command
+from korgalore import (
+    AuthenticationError,
+    ConfigurationError,
+    InsufficientScopesError,
+    RemoteError,
+    atomic_write,
+    split_command,
+)
 
 logger = logging.getLogger('korgalore')
+
+
+def effective_creds_scopes(creds: Any) -> Any:
+    """Return concrete granted scopes, falling back to configured scopes.
+
+    Args:
+        creds: Google credentials instance loaded from disk or OAuth flow.
+
+    Returns:
+        Granted scope collection if present as a concrete sequence or set,
+        otherwise the credential's configured ``scopes`` attribute or ``None``.
+    """
+    # Prefer granted_scopes only when it is a concrete collection so tokens
+    # without explicit granted_scopes still fall back to .scopes.
+    granted = getattr(creds, 'granted_scopes', None)
+    if isinstance(granted, (list, tuple, set, frozenset)):
+        return granted
+    return getattr(creds, 'scopes', None)
+
+
+def default_scope_checker(granted_scopes: Any, required_scopes: Sequence[str]) -> bool:
+    """Check whether concrete granted scopes cover every required scope."""
+    if not isinstance(granted_scopes, (list, tuple, set, frozenset)):
+        return True
+    granted = {s.rstrip('/') for s in granted_scopes if isinstance(s, str) and s}
+    return all(req.rstrip('/') in granted for req in required_scopes)
+
 
 # InstalledAppFlow.run_local_server() returns either flavour depending on what
 # the client_secrets file describes. Both expose the valid/expired/refresh_token
@@ -36,6 +70,7 @@ class OAuthFileCredentials(BaseCredentials):
         scopes: Sequence[str],
         interactive: bool = True,
         target_type: str = 'gmail',
+        scope_checker: Callable[[Any, Sequence[str]], bool] | None = None,
     ) -> None:
         """Initialize file-backed OAuth credentials for a Google target.
 
@@ -52,6 +87,8 @@ class OAuthFileCredentials(BaseCredentials):
                          If False, raise ``AuthenticationError`` on
                          ``refresh()`` instead (for GUI/unattended mode).
             target_type: Target type string reported in AuthenticationError.
+            scope_checker: Optional callable validating granted scopes against
+                           required scopes.
 
         Raises:
             ConfigurationError: If credentials file path is empty.
@@ -62,6 +99,7 @@ class OAuthFileCredentials(BaseCredentials):
         self._interactive = interactive
         self._scopes = list(scopes)
         self._target_type = target_type
+        self._scope_checker = scope_checker or default_scope_checker
 
         if not credentials_file:
             raise ConfigurationError(f"No credentials file specified for target '{identifier}'.")
@@ -113,10 +151,29 @@ class OAuthFileCredentials(BaseCredentials):
         if self._creds:
             self._creds.expiry = value
 
+    def _has_required_scopes(self, creds: Any) -> bool:
+        """Return True if credentials satisfy all required scopes."""
+        return self._scope_checker(effective_creds_scopes(creds), self._scopes)
+
     @property
     def valid(self) -> bool:
-        """Whether loaded OAuth2 credentials are present and currently valid."""
+        """Whether loaded OAuth2 credentials are valid and satisfy required scopes."""
+        if self._creds and not self._has_required_scopes(self._creds):
+            return False
         return bool(self._creds and self._creds.valid)
+
+    @property
+    def interactive(self) -> bool:
+        """Whether this credential provider may prompt interactively."""
+        return self._interactive
+
+    def _missing_scopes_error(self) -> InsufficientScopesError:
+        """Build an InsufficientScopesError with remediation instructions."""
+        return InsufficientScopesError(
+            f"OAuth token for '{self.identifier}' lacks required scopes. Run 'kgl auth {self.identifier}'.",
+            target_id=self.identifier,
+            target_type=self._target_type,
+        )
 
     def _save_token(self) -> None:
         """Persist current OAuth credentials to the configured token file."""
@@ -147,29 +204,44 @@ class OAuthFileCredentials(BaseCredentials):
                                 authentication is needed.
             AuthenticationError: If refresh fails or authentication is needed
                                  in non-interactive mode.
+            InsufficientScopesError: If the loaded or refreshed token lacks
+                                     required OAuth scopes.
         """
         just_loaded = self._load_token_file()
-        if just_loaded and self._creds and self._creds.valid:
-            return
-
-        req = request or Request()
-        # If there are no (valid) credentials available, refresh or let the user log in
-        if self._creds and self._creds.refresh_token:
-            try:
-                self._creds.refresh(req)  # type: ignore[no-untyped-call]
-                self._save_token()
+        if self._creds and not self._has_required_scopes(self._creds):
+            if not self._interactive:
+                raise self._missing_scopes_error()
+            logger.info("OAuth token for '%s' lacks required scopes; re-authenticating...", self.identifier)
+        else:
+            if just_loaded and self._creds and self._creds.valid:
                 return
-            except RefreshError as e:
-                logger.warning('OAuth token for target %s has expired or been revoked.', self.identifier)
-                self._quarantine_token()
-                self._creds = None
-                if not self._interactive:
-                    # In non-interactive mode (GUI), fail fast so the UI can prompt re-auth
-                    raise AuthenticationError(
-                        f"OAuth token for '{self.identifier}' is invalid. Please re-authenticate.",
-                        target_id=self.identifier,
-                        target_type=self._target_type,
-                    ) from e
+
+            req = request or Request()
+            # If there are no (valid) credentials available, refresh or let the user log in
+            if self._creds and self._creds.refresh_token:
+                try:
+                    self._creds.refresh(req)  # type: ignore[no-untyped-call]
+                    if not self._has_required_scopes(self._creds):
+                        if not self._interactive:
+                            raise self._missing_scopes_error()
+                        logger.info(
+                            "OAuth token for '%s' lacks required scopes; re-authenticating...",
+                            self.identifier,
+                        )
+                    else:
+                        self._save_token()
+                        return
+                except RefreshError as e:
+                    logger.warning('OAuth token for target %s has expired or been revoked.', self.identifier)
+                    self._quarantine_token()
+                    self._creds = None
+                    if not self._interactive:
+                        # In non-interactive mode (GUI), fail fast so the UI can prompt re-auth
+                        raise AuthenticationError(
+                            f"OAuth token for '{self.identifier}' is invalid. Please re-authenticate.",
+                            target_id=self.identifier,
+                            target_type=self._target_type,
+                        ) from e
 
         if not self._credentials_file.exists():
             raise ConfigurationError(
@@ -193,6 +265,8 @@ class OAuthFileCredentials(BaseCredentials):
         Raises:
             ConfigurationError: If credentials file is not found.
             AuthenticationError: If the local OAuth authorization flow fails.
+            InsufficientScopesError: If the user completes OAuth consent without
+                                     granting all required scopes.
         """
         if not self._credentials_file.exists():
             raise ConfigurationError(
@@ -201,13 +275,18 @@ class OAuthFileCredentials(BaseCredentials):
         logger.critical('Log in to account for %s', self.identifier)
         try:
             flow = InstalledAppFlow.from_client_secrets_file(str(self._credentials_file), self._scopes)
-            self._creds = flow.run_local_server(port=0)
+            new_creds = flow.run_local_server(port=0)
         except Exception as e:
             raise AuthenticationError(
                 f"OAuth flow failed for target '{self.identifier}': {e}",
                 target_id=self.identifier,
                 target_type=self._target_type,
             ) from e
+        # Validate scopes on the fresh credentials before updating self._creds or
+        # saving token.json so partial consent never overwrites a working token.
+        if not self._has_required_scopes(new_creds):
+            raise self._missing_scopes_error()
+        self._creds = new_creds
         self._save_token()
 
 

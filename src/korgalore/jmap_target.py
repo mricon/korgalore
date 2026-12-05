@@ -28,6 +28,7 @@ class JmapTarget:
         timeout: int = 60,
         reqsession: requests.Session | None = None,
         message_date: str = DEFAULT_MESSAGE_DATE,
+        find_existing: bool = False,
     ) -> None:
         """Initialize JMAP service.
 
@@ -42,6 +43,10 @@ class JmapTarget:
             message_date: 'date' or 'received' to give the server a date
                 from the message headers, or 'import' to use the time of
                 delivery
+            find_existing: True to look for a message in the whole account
+                before importing it, even when the delivery has no initial
+                labels. Needed when any delivery to this target can have
+                them; costs one more query per new message.
 
         Raises:
             ConfigurationError: If configuration is invalid
@@ -51,6 +56,7 @@ class JmapTarget:
         self.username = username
         self._reqsession = reqsession
         self.message_date = check_message_date(identifier, message_date)
+        self.find_existing = find_existing
 
         # Load token from file or use provided token
         if token:
@@ -75,6 +81,69 @@ class JmapTarget:
 
         # Mailbox cache
         self._mailbox_map: dict[str, str] | None = None  # name -> id
+
+        # Per-pull session cache: clean_msgid -> (email_id, applied_mailbox_ids, created_in_pull)
+        self._imported_msgids: dict[str, tuple[str, set[str], bool]] = {}
+
+    def _add_mailboxes(self, email_id: str, mailbox_ids: list[str]) -> bool:
+        """Add mailbox IDs to an existing email via JMAP Email/set.
+
+        Args:
+            email_id: Existing JMAP email ID to update.
+            mailbox_ids: Mailbox IDs to attach to the email.
+
+        Returns:
+            True if the update succeeded (or nothing needed updating), or False if
+            the server reported ``notFound`` so the caller can fall back to import.
+
+        Raises:
+            RemoteError: If the HTTP request fails or JMAP returns another error.
+        """
+        if not mailbox_ids or not self.api_url:
+            return True
+        update_patch = {f'mailboxIds/{mb_id}': True for mb_id in mailbox_ids}
+        request_body = {
+            'using': ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
+            'methodCalls': [
+                [
+                    'Email/set',
+                    {
+                        'accountId': self.account_id,
+                        'update': {
+                            email_id: update_patch,
+                        },
+                    },
+                    'call-set',
+                ]
+            ],
+        }
+        try:
+            response = self._get_session().post(
+                self.api_url,
+                json=request_body,
+                headers={'Authorization': f'Bearer {self.token}'},
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            result = response.json()
+        except requests.RequestException as e:
+            raise RemoteError(f'Failed to update mailboxes for email {email_id}: {e}') from e
+
+        for method_response in result.get('methodResponses', []):
+            method_name, method_result, _ = method_response
+            if method_name == 'error':
+                raise RemoteError(f'JMAP Email/set failed: {method_result}')
+            if method_name == 'Email/set':
+                not_updated = method_result.get('notUpdated') or {}
+                if email_id in not_updated:
+                    err = not_updated[email_id]
+                    if isinstance(err, dict) and err.get('type') == 'notFound':
+                        logger.debug('Existing JMAP message %s vanished before Email/set update', email_id)
+                        return False
+                    raise RemoteError(f'JMAP Email/set failed: {not_updated}')
+                if not_updated:
+                    raise RemoteError(f'JMAP Email/set failed: {not_updated}')
+        return True
 
     def _get_session(self) -> requests.Session:
         """Get requests session, using provided one or falling back to requests module."""
@@ -296,6 +365,63 @@ class JmapTarget:
             logger.debug('Failed to check for existing message: %s', e)
             return False
 
+    def _find_existing_message(self, message_id: str) -> str | None:
+        """Find any existing email in the JMAP account matching Message-ID.
+
+        Expects angle-bracketed Message-IDs so RFC 8621 header substring matching
+        is bounded and does not match substrings of unrelated Message-IDs. Unlike
+        ``_check_message_exists``, query errors fail closed by raising
+        ``RemoteError`` instead of returning None and risking duplicate imports
+        with initial labels into INBOX.
+
+        Args:
+            message_id: Angle-bracketed RFC 5322 Message-ID header value.
+
+        Returns:
+            JMAP email ID if found in any mailbox, or None if absent.
+
+        Raises:
+            RemoteError: If the HTTP request fails or JMAP returns an error.
+        """
+        assert self.api_url is not None, 'Must call connect() first'
+        request_body = {
+            'using': ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
+            'methodCalls': [
+                [
+                    'Email/query',
+                    {
+                        'accountId': self.account_id,
+                        'filter': {'header': ['Message-ID', message_id]},
+                        'limit': 1,
+                    },
+                    'call-0',
+                ]
+            ],
+        }
+        try:
+            response = self._get_session().post(
+                self.api_url,
+                json=request_body,
+                headers={'Authorization': f'Bearer {self.token}'},
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            result = response.json()
+        except requests.RequestException as e:
+            raise RemoteError(f'Failed to query JMAP message {message_id}: {e}') from e
+
+        for method_response in result.get('methodResponses', []):
+            method_name, method_result, _ = method_response
+            if method_name == 'error':
+                raise RemoteError(f'JMAP Email/query failed: {method_result}')
+            if method_name == 'Email/query':
+                ids = method_result.get('ids', [])
+                if ids:
+                    return str(ids[0])
+                return None
+
+        raise RemoteError(f'Unexpected JMAP Email/query response: {result}')
+
     def import_message(
         self,
         raw_message: bytes,
@@ -303,6 +429,7 @@ class JmapTarget:
         feed_name: str | None = None,
         delivery_name: str | None = None,
         subfolder: str | None = None,
+        initial_labels: list[str] | None = None,
     ) -> Any:
         """Import raw email message to JMAP server.
 
@@ -312,6 +439,7 @@ class JmapTarget:
             feed_name: Optional feed name for trace header
             delivery_name: Optional delivery name for trace header
             subfolder: Ignored for JMAP (use labels for multiple folders)
+            initial_labels: Optional initial folder names applied only on initial arrival
 
         Returns:
             JMAP import result dict
@@ -321,22 +449,61 @@ class JmapTarget:
         msg = RawMessage(raw_message)
 
         # Step 1: Translate folder names to IDs (needed for both dedup check and import)
-        if labels:
-            mailbox_ids_list = self.translate_folders(labels)
-        else:
-            # Default to INBOX if no folders specified
-            mailbox_ids_list = self.translate_folders(['inbox'])
+        literal_mb_ids = list(dict.fromkeys(self.translate_folders(labels))) if labels else []
+        effective_initial_mb_ids: list[str] = []
+        if initial_labels:
+            effective_initial_mb_ids = [
+                mb_id for mb_id in dict.fromkeys(self.translate_folders(initial_labels)) if mb_id not in literal_mb_ids
+            ]
+        # A JMAP email must live in at least one mailbox (see
+        # docs/target-quirks.rst), so new mail with nowhere else to go lands
+        # in INBOX. That is only a home for new mail:
+        # it is never added to a copy that already exists, or an archived
+        # message would come back to the inbox.
+        import_mb_ids = literal_mb_ids + effective_initial_mb_ids or self.translate_folders(['inbox'])
 
-        # Step 2: Check if message already exists in target mailbox(es)
-        if msg.message_id and self._check_message_exists(msg.message_id, mailbox_ids_list):
+        clean_msgid = msg.bare_message_id
+
+        # Step 2: Check intra-pull cache
+        if clean_msgid and clean_msgid in self._imported_msgids:
+            existing_id, applied_mb_ids, created_in_pull = self._imported_msgids[clean_msgid]
+            target_mb_ids = import_mb_ids if created_in_pull else literal_mb_ids
+            missing_mb_ids = [mb_id for mb_id in target_mb_ids if mb_id not in applied_mb_ids]
+            if not missing_mb_ids:
+                logger.debug('Skipping duplicate JMAP import for %s in same pull', clean_msgid)
+                return {'id': existing_id, 'skipped': True}
+
+            if self._add_mailboxes(existing_id, missing_mb_ids):
+                applied_mb_ids.update(missing_mb_ids)
+                return {'id': existing_id, 'modified': True}
+            logger.debug('Existing JMAP message %s vanished before update; falling back to import', existing_id)
+            self._imported_msgids.pop(clean_msgid, None)
+
+        # Step 3: Check if message already exists in target mailbox(es)
+        if msg.message_id and self._check_message_exists(msg.message_id, literal_mb_ids or import_mb_ids):
             logger.debug('Skipping import: message %s already in target mailbox', msg.message_id)
             return {'id': '(duplicate)', 'skipped': True}
 
-        # Step 3: Upload blob
+        # Step 3b: Check if message already exists anywhere in the JMAP account.
+        # With find_existing this runs before every first import: a later
+        # delivery in the same pull may have initial labels, and by then the
+        # cache must know whether the message was new.
+        if (effective_initial_mb_ids or self.find_existing) and clean_msgid:
+            found_id = self._find_existing_message(f'<{clean_msgid}>')
+            if found_id is not None:
+                if self._add_mailboxes(found_id, literal_mb_ids):
+                    self._imported_msgids[clean_msgid] = (found_id, set(literal_mb_ids), False)
+                    if not literal_mb_ids:
+                        logger.debug('Skipping import: message %s already exists as %s', clean_msgid, found_id)
+                        return {'id': found_id, 'skipped': True}
+                    return {'id': found_id, 'modified': True}
+                logger.debug('Existing JMAP message %s vanished before update; falling back to import', found_id)
+
+        # Step 4: Upload blob
         blob_id = self._upload_blob(msg.as_bytes(feed_name, delivery_name))
 
         # Build mailboxIds dict (id -> true)
-        mailbox_ids = {mb_id: True for mb_id in mailbox_ids_list}
+        mailbox_ids = {mb_id: True for mb_id in import_mb_ids}
 
         email: dict[str, Any] = {
             'blobId': blob_id,
@@ -378,7 +545,10 @@ class JmapTarget:
                     # Check for successful creation first
                     created = method_result.get('created', {})
                     if 'msg1' in created:
-                        logger.debug('Imported message: %s', created['msg1']['id'])
+                        msg_id = str(created['msg1']['id'])
+                        logger.debug('Imported message: %s', msg_id)
+                        if clean_msgid:
+                            self._imported_msgids[clean_msgid] = (msg_id, set(import_mb_ids), True)
                         return created['msg1']
 
                     # If not created, check if there were errors (notCreated will be non-empty)
@@ -388,6 +558,13 @@ class JmapTarget:
                         if 'msg1' in not_created and not_created['msg1'].get('type') == 'alreadyExists':
                             existing_id = not_created['msg1'].get('existingId', '(unknown)')
                             logger.debug('Message already exists with id: %s', existing_id)
+                            if (
+                                existing_id
+                                and existing_id != '(unknown)'
+                                and self._add_mailboxes(existing_id, literal_mb_ids)
+                                and clean_msgid
+                            ):
+                                self._imported_msgids[clean_msgid] = (existing_id, set(literal_mb_ids), False)
                             return {'id': existing_id}
                         # Any other error is a real failure
                         raise RemoteError(f'JMAP Email/import failed: {not_created}')

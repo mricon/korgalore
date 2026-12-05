@@ -69,7 +69,10 @@ Every message needs a mailbox
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 RFC 8621 does not allow an email that is in no mailbox. So when a delivery
-gives no ``labels``, korgalore imports the message into ``INBOX``.
+gives no ``labels``, korgalore imports the message into ``INBOX``. This
+``INBOX`` is only for new messages: korgalore never adds it to a message
+that is already in the account, or a message you archived would come back
+to your inbox.
 
 Message dates
 ~~~~~~~~~~~~~
