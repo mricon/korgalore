@@ -10,12 +10,15 @@ noise into somebody's debug log.
 """
 
 import io
+from unittest.mock import patch
 
 import click
 import pytest
+from click.testing import CliRunner
 
-from korgalore import format_key_for_display
-from korgalore.cli import progress_file
+from korgalore import AuthenticationError, format_key_for_display
+from korgalore.cli import auth, get_target, progress_file
+from tests.digest_helpers import make_ctx
 
 
 @pytest.mark.parametrize(
@@ -75,3 +78,58 @@ def test_hidden_bar_writes_nothing_to_stdout(capsys: pytest.CaptureFixture[str])
     # stream is what keeps it off the user's terminal, so check it landed here.
     assert isinstance(stream, io.StringIO)
     assert 'Hiding' in stream.getvalue()
+
+
+class _Stdin:
+    """Stand-in for sys.stdin that reports a fixed isatty() answer."""
+
+    def __init__(self, tty: bool) -> None:
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+
+@pytest.mark.parametrize(
+    ('gui_mode', 'stdin', 'expected'),
+    [
+        (False, _Stdin(True), True),
+        # Timers and cron jobs have no terminal to answer a browser login
+        (False, _Stdin(False), False),
+        # Service managers can start us with stdin closed entirely
+        (False, None, False),
+        # The GUI runs its own login flow from the menu
+        (True, _Stdin(True), False),
+    ],
+    ids=['tty', 'no-tty', 'no-stdin', 'gui'],
+)
+def test_get_target_interactive_only_on_terminal(gui_mode: bool, stdin: _Stdin | None, expected: bool) -> None:
+    """A browser OAuth flow may only start when someone is there to finish it."""
+    ctx = make_ctx(
+        {
+            'config': {'targets': {'test': {'type': 'gmail', 'credentials': 'creds.json'}}},
+            'targets': {},
+            'gui_mode': gui_mode,
+        }
+    )
+    with (
+        patch('sys.stdin', stdin),
+        patch('korgalore.cli.get_gmail_target', return_value='target-service') as mock_gmail,
+    ):
+        assert get_target(ctx, 'test') == 'target-service'
+    assert mock_gmail.call_args.kwargs['interactive'] is expected
+
+
+@pytest.mark.parametrize('on_terminal', [True, False], ids=['tty', 'no-tty'])
+def test_auth_without_terminal_says_to_use_one(on_terminal: bool, caplog: pytest.LogCaptureFixture) -> None:
+    """Off a terminal no login can start, so "requires authentication" alone would be a dead end."""
+    obj = {'config': {'targets': {'test': {'type': 'gmail', 'credentials': 'creds.json'}}}, 'targets': {}}
+    error = AuthenticationError("Target 'test' requires authentication.", target_id='test', target_type='gmail')
+    with (
+        patch('korgalore.cli.stdin_is_terminal', return_value=on_terminal),
+        patch('korgalore.cli.get_target', side_effect=error),
+    ):
+        result = CliRunner().invoke(auth, ['test'], obj=obj)
+
+    assert result.exit_code == 1
+    assert ('from a terminal' in caplog.text) is not on_terminal

@@ -259,6 +259,15 @@ def resolve_target_name(target: str | None, targets: dict[str, Any]) -> str:
     return default
 
 
+def stdin_is_terminal() -> bool:
+    """Return whether someone is at a terminal to answer us.
+
+    Service managers can start us with stdin closed, which leaves
+    sys.stdin as None.
+    """
+    return bool(sys.stdin is not None and sys.stdin.isatty())
+
+
 def get_target(ctx: click.Context, identifier: str) -> Any:
     """Get or create a target service instance by identifier."""
     if identifier in ctx.obj['targets']:
@@ -275,8 +284,9 @@ def get_target(ctx: click.Context, identifier: str) -> Any:
     target_type = details.get('type', '')
 
     # Instantiate based on type
-    # In GUI mode, don't run interactive OAuth flows
-    interactive = not ctx.obj.get('gui_mode', False)
+    # A browser OAuth flow waits for its callback forever, so only start one
+    # when someone is at a terminal to finish it. The GUI runs its own flow.
+    interactive = not ctx.obj.get('gui_mode', False) and stdin_is_terminal()
     service: Any
     if target_type == 'gmail':
         service = get_gmail_target(
@@ -1970,6 +1980,8 @@ def auth(ctx: click.Context, target: str | None) -> None:
             logger.info('Authenticated target: %s (type: %s)', identifier, target_type)
         except (ConfigurationError, AuthenticationError, RemoteError) as e:
             logger.error('Failed to authenticate target %s: %s', identifier, e)
+            if isinstance(e, AuthenticationError) and not stdin_is_terminal():
+                logger.error('Run "kgl auth" from a terminal: a login cannot start without one.')
             raise click.Abort() from e
         except click.Abort:
             logger.error('Failed to authenticate target: %s', identifier)
