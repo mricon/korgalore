@@ -66,6 +66,7 @@ Non-features
    configuration
    usage
    digests
+   target-quirks
    contributing
 
 Indices and tables
