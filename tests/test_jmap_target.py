@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from korgalore import ConfigurationError, RemoteError
+from korgalore import ConfigurationError, RemoteError, get_requests_session
 from korgalore.jmap_target import JmapTarget
 from korgalore.message import RawMessage
 from tests.target_helpers import DATED_MESSAGE, UNDATED_MESSAGE
@@ -83,7 +83,7 @@ def query_response(ids: list[str]) -> MagicMock:
 @pytest.fixture
 def mock_post() -> Iterator[MagicMock]:
     post = MagicMock()
-    with patch('korgalore.jmap_target.requests.post', post):
+    with patch.object(requests.Session, 'post', post):
         yield post
 
 
@@ -172,10 +172,22 @@ class TestJmapTargetInit:
             make_target(**kwargs)
 
 
+class TestJmapTargetSession:
+    """Which requests session a target sends its HTTP calls through."""
+
+    def test_given_session_is_used(self) -> None:
+        session = requests.Session()
+        assert make_target(reqsession=session)._get_session() is session
+
+    def test_falls_back_to_shared_session(self) -> None:
+        """Without a session of its own, a target must still send korgalore's User-Agent."""
+        assert make_target()._get_session() is get_requests_session()
+
+
 class TestJmapTargetConnect:
     """Tests for JmapTarget connect method."""
 
-    @patch('korgalore.jmap_target.requests.get')
+    @patch.object(requests.Session, 'get')
     def test_connect_success_once(self, mock_get: MagicMock) -> None:
         """Session discovery fills in the session state, and repeated calls don't reconnect."""
         mock_get.return_value = json_response(SAMPLE_SESSION)
@@ -210,7 +222,7 @@ class TestJmapTargetConnect:
         ],
         ids=['request-failure', 'missing-api-url', 'missing-upload-url', 'account-not-found'],
     )
-    @patch('korgalore.jmap_target.requests.get')
+    @patch.object(requests.Session, 'get')
     def test_connect_failures(
         self,
         mock_get: MagicMock,

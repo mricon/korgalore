@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from korgalore import ConfigurationError, RemoteError
+from korgalore import ConfigurationError, RemoteError, get_requests_session
 from korgalore.message import DEFAULT_MESSAGE_DATE, RawMessage, check_message_date
 
 logger = logging.getLogger('korgalore')
@@ -146,11 +146,10 @@ class JmapTarget:
         return True
 
     def _get_session(self) -> requests.Session:
-        """Get requests session, using provided one or falling back to requests module."""
-        if self._reqsession is not None:
-            return self._reqsession
-        # Fall back to requests module directly (creates new connection each time)
-        return requests  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
+        """Get the requests session, falling back to korgalore's shared one."""
+        # Looked up on each call rather than stored at init, because
+        # close_requests_session() may replace the shared session.
+        return self._reqsession or get_requests_session()
 
     def connect(self) -> None:
         """Connect to JMAP server and discover session."""
