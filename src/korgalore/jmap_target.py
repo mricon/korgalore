@@ -150,7 +150,7 @@ class JmapTarget:
         if self._reqsession is not None:
             return self._reqsession
         # Fall back to requests module directly (creates new connection each time)
-        return requests  # type: ignore[return-value]  # ty: ignore[invalid-return-type]
+        return requests  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
 
     def connect(self) -> None:
         """Connect to JMAP server and discover session."""

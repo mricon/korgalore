@@ -97,6 +97,9 @@ Development
   and pytest 9.2, and move the ``liblore`` submodule to v0.10.2. The
   minimum versions in ``pyproject.toml`` are unchanged
 
+* Update ty to 1.2.0, and use the new name of a rule that ty 1.0
+  renamed in an ignore comment
+
 v0.7.1 (2026-11-26)
 -------------------
 
