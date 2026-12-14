@@ -2,14 +2,15 @@
 
 import email
 from datetime import UTC, datetime
+from email.headerregistry import MessageIDHeader
 from email.utils import parsedate_to_datetime
 from unittest.mock import patch
 
 import pytest
-from liblore.utils import get_clean_msgid
+from liblore.utils import get_clean_msgid, parse_message
 
 from korgalore import ConfigurationError
-from korgalore.message import RawMessage, check_message_date
+from korgalore.message import RawMessage, check_message_date, msg_get_msgid
 from tests.target_helpers import DATED_MESSAGE, RECEIVED_AT, SENT_AT, UNDATED_MESSAGE
 
 RECEIVED_ONLY = b'Received: by lore.example.org; Mon, 2 Nov 2026 10:00:00 +0000\n\nBody\n'
@@ -21,6 +22,40 @@ def trace_value(result: bytes) -> str:
     value = email.message_from_bytes(result)['X-Korgalore-Trace']
     assert value is not None
     return ' '.join(value.split())
+
+
+class TestMsgGetMsgid:
+    """msg_get_msgid() must return a usable ID even when the stdlib parser crashes.
+
+    CPython 3.11 and older 3.12 releases raise IndexError from the
+    Message-ID parser on IDs such as ``<<id@host>>``. The ``crashes``
+    cases patch the parser to stand in for those releases, so the
+    fallback is tested on every Python.
+    """
+
+    @pytest.mark.parametrize(
+        ('raw', 'crashes', 'expected'),
+        [
+            pytest.param(b'Message-ID: <abc@example.com>\n\nbody\n', False, '<abc@example.com>', id='plain'),
+            pytest.param(b'Subject: no id\n\nbody\n', False, '(none)', id='missing-gives-default'),
+            pytest.param(
+                b'Message-ID: <<bad@example.com>>\n\nbody\n', True, '<<bad@example.com>>', id='crash-gives-raw'
+            ),
+            # The raw text keeps the fold, which must not reach state files or logs
+            pytest.param(
+                b'Message-ID:\n <<folded@example.com>>\n\nbody\n',
+                True,
+                '<<folded@example.com>>',
+                id='crash-raw-is-unfolded',
+            ),
+            pytest.param(b'Message-ID: \n\nbody\n', True, '(none)', id='crash-on-empty-gives-default'),
+        ],
+    )
+    def test_msgid(self, raw: bytes, crashes: bool, expected: str) -> None:
+        msg = parse_message(raw)
+        side_effect = IndexError('list index out of range') if crashes else None
+        with patch.object(MessageIDHeader, 'value_parser', wraps=MessageIDHeader.value_parser, side_effect=side_effect):
+            assert msg_get_msgid(msg, '(none)') == expected
 
 
 class TestRawMessage:

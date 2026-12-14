@@ -18,6 +18,7 @@ from korgalore import (
     atomic_write,
     run_git_command,
 )
+from korgalore.message import msg_get_msgid
 
 logger = logging.getLogger('korgalore')
 
@@ -292,7 +293,7 @@ class PIFeed:
             raw_message = self.get_message_at_commit(epoch, commit)
             msg = parse_message(raw_message)
             subject = msg_get_subject(msg) or '(no subject)'
-            msgid = msg.get('Message-ID', '(no message-id)')
+            msgid = msg_get_msgid(msg, '(no message-id)')
             # msg_get_subject() collapses internal whitespace runs, which
             # state files written before it holding a tab- or double-space
             # subject would no longer match. Clean the stored side too;
@@ -673,7 +674,7 @@ class PIFeed:
             else:
                 msg = message
             subject = msg_get_subject(msg) or '(no subject)'
-            msgid = msg.get('Message-ID', '(no message-id)')
+            msgid = msg_get_msgid(msg, '(no message-id)')
 
         return {
             'last': commit,

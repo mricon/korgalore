@@ -69,7 +69,7 @@ from korgalore.maintainers import (
     get_subsystem,
     normalize_subsystem_name,
 )
-from korgalore.message import DEFAULT_MESSAGE_DATE
+from korgalore.message import DEFAULT_MESSAGE_DATE, msg_get_msgid
 from korgalore.pipe_target import PipeTarget
 from korgalore.rules import DeliveryRule, evaluate_rules, parse_rules
 from korgalore.summarizer import (
@@ -858,7 +858,7 @@ def deliver_commit(
         raw_message = feed.get_message_at_commit(epoch, commit)
         target.connect()
         msg = parse_message(raw_message)
-        msgid: str = msg.get('Message-ID', '')
+        msgid = msg_get_msgid(msg)
 
         # Check bozofilter before delivering
         if bozofilter:

@@ -11,6 +11,7 @@ failures don't count.
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from email.headerregistry import MessageIDHeader
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -655,6 +656,32 @@ class TestDeliverBadObjectCommit:
 
         assert result is None
         feed.mark_failed_delivery.assert_called_once_with('test-delivery', 0, 'deadbeef' * 5)
+
+
+class TestDeliverUnparseableMsgid:
+    """deliver_commit must deliver a message whose Message-ID crashes the parser.
+
+    CPython 3.11 and older 3.12 releases raise IndexError from the stdlib
+    Message-ID parser on IDs such as ``<<id@host>>``; the patch stands in
+    for them. The header is only used for bookkeeping, so it must not stop
+    delivery.
+
+    See: 05a7f241-be66-4586-9097-26e18eacf5b1@oss.qualcomm.com
+    """
+
+    def test_message_is_delivered(self) -> None:
+        feed = MagicMock()
+        feed.feed_key = 'netdev'
+        feed.is_noop_commit.return_value = False
+        feed.get_message_at_commit.return_value = b'From: a@example.com\nMessage-ID: <<bad@example.com>>\n\nbody\n'
+        target = MagicMock()
+
+        with patch.object(MessageIDHeader, 'value_parser', side_effect=IndexError('list index out of range')):
+            result = deliver_commit('d', target, feed, 0, 'commit1', ['label'])
+
+        assert result == '<<bad@example.com>>'
+        target.import_message.assert_called_once()
+        feed.mark_failed_delivery.assert_not_called()
 
 
 class TestRetryNoopDoesNotRewindPointer:

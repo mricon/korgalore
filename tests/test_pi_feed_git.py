@@ -7,6 +7,7 @@ are built once per module.
 import json
 import logging
 from datetime import UTC, datetime
+from email.headerregistry import MessageIDHeader
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -176,6 +177,26 @@ class TestSaveDeliveryInfoMessages:
         assert entry['last'] == commit
         assert entry['subject'] == subject
         assert entry['msgid'] == msgid
+
+    def test_unparseable_msgid_is_stored_raw(self, tmp_path: Path) -> None:
+        """A Message-ID the stdlib parser crashes on is stored as written.
+
+        CPython 3.11 and older 3.12 releases raise IndexError from the
+        Message-ID parser on IDs such as ``<<id@host>>``, so the patch
+        stands in for them. Writing the state entry must not abort the
+        pull.
+
+        See: 05a7f241-be66-4586-9097-26e18eacf5b1@oss.qualcomm.com
+        """
+        raw = b'Subject: odd id\nMessage-ID: <<bad@example.com>>\n\nbody\n'
+        repo = InboxRepo(tmp_path / 'test-feed')
+        commit = repo.add(raw, WHEN)
+        feed = real_feed(repo.feed_dir)
+
+        with patch.object(MessageIDHeader, 'value_parser', side_effect=IndexError('list index out of range')):
+            feed.save_delivery_info('test-delivery', 0, latest_commit=commit)
+
+        assert read_epochs(feed)['0']['msgid'] == '<<bad@example.com>>'
 
     def test_encoded_and_folded_subject_is_readable(self, tmp_path: Path) -> None:
         """A folded, RFC 2047 encoded subject lands decoded and on one line."""

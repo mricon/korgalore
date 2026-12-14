@@ -16,6 +16,25 @@ DEFAULT_MESSAGE_DATE = 'date'
 EARLIEST_DATE = datetime(1970, 1, 1, tzinfo=UTC)
 
 
+def msg_get_msgid(msg: EmailMessage, default: str = '') -> str:
+    """Return the Message-ID header as the email policy renders it.
+
+    This value labels state entries, log lines and delivery counts, and
+    state files written earlier hold the policy's rendering, so that
+    stays the primary form. CPython 3.11 and older 3.12 releases crash
+    inside the Message-ID parser on malformed IDs such as ``<<id@host>>``
+    (IndexError rather than a parse defect), so on any parser failure
+    fall back to the raw header text: one odd message must not abort a
+    whole pull.
+    """
+    try:
+        return str(msg.get('Message-ID', default))
+    except Exception:
+        raw = next((str(v) for n, v in msg.raw_items() if n.lower() == 'message-id'), '')
+        # Unfold, as the policy would have.
+        return ' '.join(raw.split()) or default
+
+
 def is_plausible_date(when: datetime) -> bool:
     """Whether a timestamp can be when a message was really sent or received.
 
